@@ -53,6 +53,26 @@ class EmailLinkTest {
         assertNull(parse("http://birddex.fun/api/auth/reset-password/t")) // not https
         assertNull(parse("https://evil.example/api/auth/reset-password/t"))
         assertNull(parse("https://birddex.fun.evil.example/api/auth/reset-password/t"))
+        assertNull(parse("https://birddex.fun:8443/api/auth/reset-password/t")) // unexpected port
+        assertNull(parse("https://birddex.fun:443/api/auth/reset-password/t")) // explicit port
+        assertNull(parse("https://user@birddex.fun/api/auth/reset-password/t")) // userinfo
+    }
+
+    @Test fun explicitPortIsAcceptedOnlyWhenExpected() {
+        assertEquals(
+            EmailLink.ResetPassword("tok"),
+            EmailLink.parse("https://birddex.fun:8443/api/auth/reset-password/tok", "birddex.fun", sitePort = 8443),
+        )
+        assertNull(EmailLink.parse("https://birddex.fun/api/auth/reset-password/tok", "birddex.fun", sitePort = 8443))
+    }
+
+    @Test fun malformedPercentEncodedQueryTokensReturnNullInsteadOfCrashing() {
+        assertNull(parse("https://birddex.fun/api/auth/verify-email?token=%ZZ"))
+        assertNull(parse("https://birddex.fun/api/auth/verify-email?token=abc%"))
+        assertNull(parse("https://birddex.fun/api/auth/verify-email?token=abc%2"))
+        assertNull(EmailLink.queryParam("token=%ZZ", "token"))
+        assertNull(EmailLink.queryParam("token=abc%", "token"))
+        assertNull(EmailLink.queryParam("token=%ZZ&token=valid", "token"))
     }
 
     @Test fun emailIsNullWhenTheTokenDoesNotSay() {

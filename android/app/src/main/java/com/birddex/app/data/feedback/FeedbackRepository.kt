@@ -64,7 +64,7 @@ class NetworkFeedbackRepository @Inject constructor(
     ): ApiResult<FeedbackSent> {
         val request = FeedbackRequest(
             category = category.apiValue,
-            message = message.take(FeedbackRepository.MAX_MESSAGE),
+            message = message.trim().take(FeedbackRepository.MAX_MESSAGE),
             pageUrl = page,
             imageExt = photoJpeg?.let { "jpg" },
         )

@@ -87,10 +87,21 @@ class NetworkFeedbackRepositoryTest {
     @Test fun longMessagesAreCutToTheApisLimit() = runBlocking {
         respond(201, """{"id":"fb-1"}""")
 
-        sendDetection(message = "x".repeat(2500), withPhoto = false)
+        sendDetection(message = "   " + "x".repeat(2500) + "   ", withPhoto = false)
 
         val sent = ApiClients.json.parseToJsonElement(server.takeRequest().body!!.utf8()).jsonObject
-        assertEquals(2000, sent["message"]!!.jsonPrimitive.content.length)
+        val sentMessage = sent["message"]!!.jsonPrimitive.content
+        assertEquals(2000, sentMessage.length)
+        assertEquals("x".repeat(2000), sentMessage)
+    }
+
+    @Test fun messageIsTrimmedBeforeSending() = runBlocking {
+        respond(201, """{"id":"fb-1"}""")
+
+        sendDetection(message = "  Wrong match  \n", withPhoto = false)
+
+        val sent = ApiClients.json.parseToJsonElement(server.takeRequest().body!!.utf8()).jsonObject
+        assertEquals("Wrong match", sent["message"]!!.jsonPrimitive.content)
     }
 
     @Test fun failuresAreReported() = runBlocking {

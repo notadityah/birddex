@@ -29,6 +29,8 @@ object NetworkModule {
     /** Cookie file name; excluded from cloud backup in res/xml so sessions don't move devices. */
     const val COOKIE_STORE_FILE = "datastore/cookies.preferences_pb"
 
+    val USER_AGENT: String = "BirdDex-Android/${BuildConfig.VERSION_NAME}"
+
     @Provides
     @Singleton
     fun provideJson(): Json = ApiClients.json
@@ -47,9 +49,10 @@ object NetworkModule {
         ApiClients.okHttpClient(
             baseUrl = BuildConfig.BASE_URL,
             cookieJar = cookieJar,
-            userAgent = "BirdDex-Android/${BuildConfig.VERSION_NAME}",
+            userAgent = USER_AGENT,
             debugLogging = BuildConfig.DEBUG,
-            onUnauthorized = sessionExpiry::onUnauthorized,
+            currentSessionGeneration = sessionExpiry::currentSessionGeneration,
+            onSessionExpired = sessionExpiry::onSessionExpired,
         )
 
     @Provides

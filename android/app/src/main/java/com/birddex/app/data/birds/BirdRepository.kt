@@ -1,5 +1,7 @@
 package com.birddex.app.data.birds
 
+import android.database.sqlite.SQLiteException
+import android.util.Log
 import com.birddex.app.data.network.ApiError
 import com.birddex.app.data.network.ApiResult
 import com.birddex.app.data.network.BirdDexApi
@@ -39,8 +41,17 @@ class OfflineFirstBirdRepository @Inject constructor(
             is ApiResult.Success -> if (result.value.isEmpty()) {
                 ApiResult.Failure(ApiError.Unexpected("Server returned no birds"))
             } else {
-                dao.replaceAll(result.value.map { it.toEntity() })
-                ApiResult.Success(Unit)
+                try {
+                    dao.replaceAll(result.value.map { it.toEntity() })
+                    ApiResult.Success(Unit)
+                } catch (e: SQLiteException) {
+                    Log.w(TAG, "Couldn't save birds to local cache", e)
+                    ApiResult.Failure(ApiError.Unexpected("Couldn't save birds locally"))
+                }
             }
         }
+
+    private companion object {
+        const val TAG = "BirdRepository"
+    }
 }

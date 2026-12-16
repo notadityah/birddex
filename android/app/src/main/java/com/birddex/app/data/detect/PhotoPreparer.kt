@@ -12,7 +12,10 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import javax.inject.Inject
+import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
 /**
@@ -43,11 +46,22 @@ data class PhotoSize(val width: Int, val height: Int)
 class BitmapPhotoPreparer @Inject constructor() : PhotoPreparer {
 
     override suspend fun prepare(photo: File): PreparedPhoto? = withContext(Dispatchers.Default) {
-        // Also catches OutOfMemoryError: a photo too big to decode is just "can't read it".
-        runCatching { prepareNow(photo) }.getOrNull()
+        try {
+            prepareNow(photo)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: OutOfMemoryError) {
+            // A photo too big to decode is just "can't read it".
+            null
+        } catch (_: IOException) {
+            null
+        } catch (_: RuntimeException) {
+            null
+        }
     }
 
-    private fun prepareNow(photo: File): PreparedPhoto? {
+    private suspend fun prepareNow(photo: File): PreparedPhoto? {
+        currentCoroutineContext().ensureActive()
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(photo.path, bounds)
         val (width, height) = bounds.outWidth to bounds.outHeight
@@ -55,6 +69,7 @@ class BitmapPhotoPreparer @Inject constructor() : PhotoPreparer {
 
         val uploadSize = scaledSize(width, height, UPLOAD_MAX_DIM)
         val detectSize = scaledSize(width, height, DETECT_MAX_DIM)
+        currentCoroutineContext().ensureActive()
         val decoded = BitmapFactory.decodeFile(
             photo.path,
             BitmapFactory.Options().apply {
@@ -63,12 +78,13 @@ class BitmapPhotoPreparer @Inject constructor() : PhotoPreparer {
             },
         ) ?: return null
 
-        val orientation = orientationOf(photo)
         try {
-            return PreparedPhoto(
-                detectJpeg = encode(decoded, detectSize, orientation, DETECT_QUALITY),
-                uploadJpeg = encode(decoded, uploadSize, orientation, UPLOAD_QUALITY),
-            )
+            currentCoroutineContext().ensureActive()
+            val orientation = orientationOf(photo)
+            val detectJpeg = encode(decoded, detectSize, orientation, DETECT_QUALITY)
+            currentCoroutineContext().ensureActive()
+            val uploadJpeg = encode(decoded, uploadSize, orientation, UPLOAD_QUALITY)
+            return PreparedPhoto(detectJpeg = detectJpeg, uploadJpeg = uploadJpeg)
         } finally {
             decoded.recycle()
         }
@@ -105,7 +121,7 @@ class BitmapPhotoPreparer @Inject constructor() : PhotoPreparer {
     private fun orientationOf(photo: File): Matrix? {
         val exif = try {
             ExifInterface(photo)
-        } catch (e: IOException) {
+        } catch (_: Exception) {
             return null
         }
         val degrees = exif.rotationDegrees
@@ -124,10 +140,13 @@ class BitmapPhotoPreparer @Inject constructor() : PhotoPreparer {
 
         /** The website's `scaleDimensions`: fit within [max] × [max], never enlarge. */
         fun scaledSize(width: Int, height: Int, max: Int): PhotoSize {
-            if (width <= max && height <= max) return PhotoSize(width, height)
+            if (width <= max && height <= max) return PhotoSize(width.coerceAtLeast(1), height.coerceAtLeast(1))
             val ratio = minOf(max.toDouble() / width, max.toDouble() / height)
             // Math.round rounds halves up, like JavaScript's (Kotlin's round() rounds them to even).
-            return PhotoSize(Math.round(width * ratio).toInt(), Math.round(height * ratio).toInt())
+            return PhotoSize(
+                width = Math.round(width * ratio).toInt().coerceAtLeast(1),
+                height = Math.round(height * ratio).toInt().coerceAtLeast(1),
+            )
         }
 
         /**

@@ -27,6 +27,11 @@ class PhotoPreparerSizeTest {
         assertEquals(PhotoSize(2, 1), scaledSize(4, 1, 2)) // 0.5 → 1 (half-even rounding would give 0)
     }
 
+    @Test fun extremeAspectRatioNeverProducesZeroDimension() {
+        assertEquals(PhotoSize(1280, 1), scaledSize(10_000, 1, 1280))
+        assertEquals(PhotoSize(1, 1280), scaledSize(1, 10_000, 1280))
+    }
+
     @Test fun decodesAtTheLargestHalvingThatStaysAboveTheTarget() {
         assertEquals(1, sampleSizeFor(4032, 3024, PhotoSize(2048, 1536))) // 2016 would be too small
         assertEquals(2, sampleSizeFor(8160, 6120, PhotoSize(2048, 1536))) // 50 MP: 4080 × 3060
