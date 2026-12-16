@@ -2,10 +2,17 @@ package com.birddex.app.data.network
 
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.stringPreferencesKey
+import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.runBlocking
 import okhttp3.Cookie
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.junit.After
@@ -118,5 +125,65 @@ class PersistentCookieJarTest {
     @Test fun corruptStoredDataMeansSignedOutNotCrash() {
         storeFile.writeText("not a protobuf")
         assertTrue(newJar().loadForRequest(api).isEmpty())
+    }
+
+    @Test fun corruptCookieEntryIsSkippedWithoutDroppingValidCookies() = runBlocking {
+        val store = newStore()
+        val raw = """
+            [
+              {"name":"bad-path","value":"x","expiresAt":${clock + 60_000},"domain":"birddex.fun","path":"no-leading-slash","secure":true,"httpOnly":true,"hostOnly":true},
+              {"name":"","value":"x","expiresAt":${clock + 60_000},"domain":"birddex.fun","path":"/","secure":true,"httpOnly":true,"hostOnly":true},
+              {"name":"__Secure-better-auth.session_token","value":"good.sig","expiresAt":${clock + 60_000},"domain":"birddex.fun","path":"/","secure":true,"httpOnly":true,"hostOnly":true}
+            ]
+        """.trimIndent()
+        store.edit { it[stringPreferencesKey("cookies")] = raw }
+
+        val loaded = PersistentCookieJar(store, now = { clock }).loadForRequest(api)
+        assertEquals(listOf("good.sig"), loaded.map { it.value })
+    }
+
+    @Test fun unchangedPersistentCookiesDoNotTriggerDiskWrites() {
+        val writes = AtomicInteger(0)
+        val base = newStore()
+        val countingStore = object : DataStore<Preferences> {
+            override val data: Flow<Preferences> get() = base.data
+            override suspend fun updateData(transform: suspend (t: Preferences) -> Preferences): Preferences {
+                writes.incrementAndGet()
+                return base.updateData(transform)
+            }
+        }
+        val jar = PersistentCookieJar(countingStore, now = { clock })
+
+        val sessionOnly = Cookie.Builder().name("tmp").value("1").hostOnlyDomain("birddex.fun").build()
+        jar.saveFromResponse(api, listOf(sessionOnly))
+        assertEquals(0, writes.get())
+
+        val persistent = sessionCookie("v1")
+        jar.saveFromResponse(api, listOf(persistent))
+        assertEquals(1, writes.get())
+
+        // Re-saving the exact same persistent cookie does not rewrite disk.
+        jar.saveFromResponse(api, listOf(persistent))
+        assertEquals(1, writes.get())
+
+        jar.clear()
+        assertEquals(2, writes.get())
+        jar.clear()
+        assertEquals(2, writes.get())
+    }
+
+    @Test fun readDoesNotSwallowCancellationException() {
+        val cancellingStore = object : DataStore<Preferences> {
+            override val data: Flow<Preferences> = flow { throw CancellationException("cancelled") }
+            override suspend fun updateData(transform: suspend (t: Preferences) -> Preferences): Preferences =
+                error("unused")
+        }
+        var cancelled = false
+        try {
+            PersistentCookieJar(cancellingStore, now = { clock }).loadForRequest(api)
+        } catch (_: CancellationException) {
+            cancelled = true
+        }
+        assertTrue(cancelled)
     }
 }

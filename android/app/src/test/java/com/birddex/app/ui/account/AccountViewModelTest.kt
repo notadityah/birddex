@@ -2,6 +2,9 @@ package com.birddex.app.ui.account
 
 import com.birddex.app.data.account.AccountRepository
 import com.birddex.app.data.account.AccountSettings
+import com.birddex.app.data.auth.AuthRepository
+import com.birddex.app.data.auth.AuthResult
+import com.birddex.app.data.auth.AuthUser
 import com.birddex.app.data.auth.SessionState
 import com.birddex.app.data.birds.Bird
 import com.birddex.app.data.birds.BirdRepository
@@ -38,13 +41,34 @@ class AccountViewModelTest {
         var stored = false
         var getResult: (() -> ApiResult<AccountSettings>)? = null
         var setResult: ApiResult<AccountSettings>? = null
+        var getGate: CompletableDeferred<Unit>? = null
         var gate: CompletableDeferred<Unit>? = null
         val saved = mutableListOf<Boolean>()
-        override suspend fun getSettings() = getResult?.invoke() ?: ApiResult.Success(AccountSettings(stored))
+        override suspend fun getSettings(): ApiResult<AccountSettings> {
+            getGate?.await()
+            return getResult?.invoke() ?: ApiResult.Success(AccountSettings(stored))
+        }
         override suspend fun setGalleryAnonymous(anonymous: Boolean): ApiResult<AccountSettings> {
             saved += anonymous
             gate?.await()
             return setResult ?: ApiResult.Success(AccountSettings(anonymous).also { stored = anonymous })
+        }
+    }
+
+    private class GatedAuthRepository(
+        private val delegate: FakeAuthRepository,
+    ) : AuthRepository by delegate {
+        var refreshGate: CompletableDeferred<Unit>? = null
+        var signOutGate: CompletableDeferred<Unit>? = null
+
+        override suspend fun refreshSession(): AuthResult<AuthUser?> {
+            refreshGate?.await()
+            return delegate.refreshSession()
+        }
+
+        override suspend fun signOut() {
+            signOutGate?.await()
+            delegate.signOut()
         }
     }
 
@@ -157,11 +181,32 @@ class AccountViewModelTest {
         assertEquals(AnonymitySetting(anonymous = false), vm.anonymity.value)
     }
 
+    @Test fun staleSettingsLoadDoesNotOverwriteToggle() {
+        val vm = open()
+        assertEquals(AnonymitySetting(anonymous = false), vm.anonymity.value)
+
+        // Start a slow reload that will return the stale value (false).
+        val getGate = CompletableDeferred<Unit>()
+        account.getGate = getGate
+        account.getResult = { ApiResult.Success(AccountSettings(galleryAnonymous = false)) }
+        vm.loadSettings()
+        assertTrue(vm.anonymity.value.loading)
+
+        // Meanwhile the user toggles to true and the server confirms true.
+        vm.toggleAnonymous()
+        assertEquals(true, vm.anonymity.value.anonymous)
+
+        // The slow reload finishes with stale false — it must not revert the toggle.
+        getGate.complete(Unit)
+        assertEquals(AnonymitySetting(anonymous = true, loading = false), vm.anonymity.value)
+    }
+
     // --- reset collection ---
 
     @Test fun resetDeletesEverythingAndSaysSo() = runTest {
         sightings.saved.value = listOf(sighting("a", 1, shared = true))
         val vm = open()
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.stats.collect {} }
         val messages = messagesOf(vm)
 
         vm.resetCollection()
@@ -184,7 +229,7 @@ class AccountViewModelTest {
 
     // --- profile numbers ---
 
-    @Test fun statsCountSpeciesFoundAndSightingsShared() {
+    @Test fun statsCountSpeciesFoundAndSightingsShared() = runTest {
         val parrot = Bird(id = 1, name = "Australian King Parrot", scientificName = "Alisterus scapularis", slug = "australian_king_parrot")
         val magpie = Bird(id = 2, name = "Australian Magpie", scientificName = "Gymnorhina tibicen", slug = "australian_magpie")
         birds.saved.value = listOf(parrot, magpie)
@@ -194,7 +239,9 @@ class AccountViewModelTest {
             sighting("c", 99, shared = true), // a bird no longer in the list
         )
 
-        assertEquals(AccountStats(found = 1, total = 2, shared = 2, sightings = 3), open().stats.value)
+        val vm = open()
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.stats.collect {} }
+        assertEquals(AccountStats(found = 1, total = 2, shared = 2, sightings = 3), vm.stats.value)
     }
 
     // --- feedback ---
@@ -256,9 +303,71 @@ class AccountViewModelTest {
         assertNull(vm.feedback.value) // doesn't pop open again
     }
 
+    @Test fun closingAndReopeningFeedbackWhileSendingBlocksDuplicatesAndDoesNotClobber() {
+        feedback.gate = CompletableDeferred()
+        val vm = open()
+        vm.openFeedback()
+        vm.sendFeedback(FeedbackCategory.Bug, "First")
+
+        vm.closeFeedback()
+        vm.openFeedback()
+        vm.sendFeedback(FeedbackCategory.Bug, "Duplicate")
+
+        assertEquals(1, feedback.sent.size)
+        assertEquals(FeedbackUiState(), vm.feedback.value)
+
+        feedback.gate!!.complete(Unit)
+        // Completion from the closed session must not clobber the reopened sheet.
+        assertEquals(FeedbackUiState(), vm.feedback.value)
+    }
+
+    @Test fun clearFeedbackErrorClearsEmptyMessageOnly() {
+        val vm = open()
+        vm.openFeedback()
+
+        vm.sendFeedback(FeedbackCategory.Bug, "   ")
+        assertEquals(FeedbackError.EmptyMessage, vm.feedback.value?.error)
+
+        vm.clearFeedbackError()
+        assertNull(vm.feedback.value?.error)
+
+        feedback.result = ApiResult.Failure(ApiError.Network)
+        vm.sendFeedback(FeedbackCategory.Bug, "Real message")
+        assertEquals(FeedbackError.Network, vm.feedback.value?.error)
+
+        vm.clearFeedbackError()
+        assertEquals(FeedbackError.Network, vm.feedback.value?.error)
+    }
+
     @Test fun nothingIsSentWithTheSheetClosed() {
         open().sendFeedback(FeedbackCategory.Bug, "Hello")
         assertTrue(feedback.sent.isEmpty())
+    }
+
+    @Test fun refreshWhileInFlightIgnoresDuplicateCall() {
+        auth.state.value = SessionState.Unknown
+        val gatedAuth = GatedAuthRepository(auth).apply { refreshGate = CompletableDeferred() }
+        val vm = AccountViewModel(gatedAuth, account, sightings, birds, feedback)
+
+        // init already started a refresh; calling refresh again while it is active is ignored.
+        vm.refresh()
+        gatedAuth.refreshGate!!.complete(Unit)
+
+        assertEquals(1, auth.refreshCalls)
+    }
+
+    @Test fun signOutSetsFlagImmediatelyAndIgnoresSecondTap() {
+        val gatedAuth = GatedAuthRepository(auth).apply { signOutGate = CompletableDeferred() }
+        val vm = AccountViewModel(gatedAuth, account, sightings, birds, feedback)
+
+        vm.signOut()
+        assertTrue(vm.signingOut.value)
+        vm.signOut()
+
+        gatedAuth.signOutGate!!.complete(Unit)
+        assertFalse(vm.signingOut.value)
+        assertEquals(1, auth.signOutCalls)
+        assertEquals(SessionState.SignedOut, auth.state.value)
     }
 
     @Test fun signOutStillWorks() {

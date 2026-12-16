@@ -1,5 +1,7 @@
 package com.birddex.app.data.sightings
 
+import android.database.sqlite.SQLiteException
+import com.birddex.app.data.auth.AuthUser
 import com.birddex.app.data.auth.SessionState
 import com.birddex.app.data.network.ApiClients
 import com.birddex.app.data.network.ApiError
@@ -7,12 +9,19 @@ import com.birddex.app.data.network.ApiResult
 import com.birddex.app.data.network.BirdDexApi
 import com.birddex.app.ui.auth.FakeAuthRepository
 import java.time.Instant
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import mockwebserver3.Dispatcher
 import mockwebserver3.MockResponse
 import mockwebserver3.MockWebServer
+import mockwebserver3.RecordedRequest
 import okhttp3.CookieJar
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -304,5 +313,143 @@ class OfflineFirstSightingRepositoryTest {
         respond(500, """{"error":"Database unavailable"}""")
 
         assertEquals(ApiResult.Success(Unit), repo.create(birdId = 14, notes = null, isPublic = false, photoJpeg = photo))
+    }
+
+    @Test fun switchingAccountDuringRefreshDoesNotSavePreviousUsersSightings() = runBlocking {
+        val refreshStarted = CountDownLatch(1)
+        val releaseRefresh = CountDownLatch(1)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                refreshStarted.countDown()
+                releaseRefresh.await(5, TimeUnit.SECONDS)
+                return MockResponse.Builder()
+                    .code(200)
+                    .addHeader("Content-Type", "application/json")
+                    .body(fixture)
+                    .build()
+            }
+        }
+
+        val job = launch(Dispatchers.IO) { repo.refresh() }
+        assertTrue(refreshStarted.await(5, TimeUnit.SECONDS))
+
+        auth.state.value = SessionState.SignedIn(
+            AuthUser(id = "u2", name = "Other User", email = "other@example.com", emailVerified = true),
+        )
+        releaseRefresh.countDown()
+        job.join()
+
+        assertTrue(saved().isEmpty())
+    }
+
+    @Test fun setPublicCancelledMidFlightRollsBackOptimisticChange() = runBlocking {
+        refreshWithFixture()
+        val patchStarted = CountDownLatch(1)
+        val releasePatch = CountDownLatch(1)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                patchStarted.countDown()
+                releasePatch.await(5, TimeUnit.SECONDS)
+                return MockResponse.Builder().code(200).body("""{"id":"$parrotId","public":false}""").build()
+            }
+        }
+
+        val job = launch(Dispatchers.IO) { repo.setPublic(parrotId, false) }
+        assertTrue(patchStarted.await(5, TimeUnit.SECONDS))
+        assertFalse(savedById(parrotId)!!.isPublic) // optimistic change applied before network finishes
+
+        job.cancelAndJoin()
+        releasePatch.countDown()
+
+        assertTrue(savedById(parrotId)!!.isPublic) // rolled back even though coroutine was cancelled
+    }
+
+    @Test fun concurrentRefreshStartedBeforeSetPublicDoesNotOverwriteOptimisticUpdate() = runBlocking {
+        refreshWithFixture()
+        val refreshStarted = CountDownLatch(1)
+        val releaseRefresh = CountDownLatch(1)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.method) {
+                "GET" -> {
+                    refreshStarted.countDown()
+                    releaseRefresh.await(5, TimeUnit.SECONDS)
+                    MockResponse.Builder()
+                        .code(200)
+                        .addHeader("Content-Type", "application/json")
+                        .body(fixture) // stale: parrot is still public=true here
+                        .build()
+                }
+                "PATCH" -> MockResponse.Builder()
+                    .code(200)
+                    .addHeader("Content-Type", "application/json")
+                    .body("""{"id":"$parrotId","public":false}""")
+                    .build()
+                else -> MockResponse.Builder().code(404).build()
+            }
+        }
+
+        val refreshJob = launch(Dispatchers.IO) { repo.refresh() }
+        assertTrue(refreshStarted.await(5, TimeUnit.SECONDS))
+
+        assertEquals(ApiResult.Success(Unit), repo.setPublic(parrotId, false))
+        releaseRefresh.countDown()
+        refreshJob.join()
+
+        assertFalse(savedById(parrotId)!!.isPublic)
+    }
+
+    @Test fun createCancelledDuringPhotoUploadDeletesOrphanedSighting() = runBlocking {
+        val uploadStarted = CountDownLatch(1)
+        val releaseUpload = CountDownLatch(1)
+        val deleteReceived = CountDownLatch(1)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when {
+                request.method == "POST" && request.url.encodedPath == "/api/sightings" -> MockResponse.Builder()
+                    .code(201)
+                    .addHeader("Content-Type", "application/json")
+                    .body(
+                        """{"id":"$newId","imageKey":"images/u_test/abc.jpg","uploadUrl":"${server.url("/images/u_test/abc.jpg?X-Amz-Signature=sig")}"}""",
+                    )
+                    .build()
+                request.method == "PUT" -> {
+                    uploadStarted.countDown()
+                    releaseUpload.await(5, TimeUnit.SECONDS)
+                    MockResponse.Builder().code(200).body("").build()
+                }
+                request.method == "DELETE" && request.url.encodedPath == "/api/sightings/$newId" -> {
+                    deleteReceived.countDown()
+                    MockResponse.Builder().code(200).addHeader("Content-Type", "application/json").body("""{"ok":true}""").build()
+                }
+                else -> MockResponse.Builder().code(404).build()
+            }
+        }
+
+        val job = launch(Dispatchers.IO) { repo.create(birdId = 14, notes = null, isPublic = false, photoJpeg = photo) }
+        assertTrue(uploadStarted.await(5, TimeUnit.SECONDS))
+
+        job.cancelAndJoin()
+        releaseUpload.countDown()
+
+        assertTrue(deleteReceived.await(5, TimeUnit.SECONDS))
+    }
+
+    @Test fun refreshReturnsFailureInsteadOfCrashingOnSqliteError() = runBlocking {
+        val failingDao = object : SightingDao by dao {
+            override suspend fun replaceAll(sightings: List<SightingEntity>) {
+                throw SQLiteException("disk full")
+            }
+        }
+        val baseUrl = server.url("/").toString()
+        val client = ApiClients.okHttpClient(baseUrl, CookieJar.NO_COOKIES, userAgent = "test", debugLogging = false)
+        val failingRepo = OfflineFirstSightingRepository(
+            ApiClients.retrofit(baseUrl, client).create<BirdDexApi>(),
+            failingDao,
+            auth,
+            ApiClients.json,
+        )
+        respond(200, fixture)
+
+        val result = failingRepo.refresh()
+        assertTrue(result is ApiResult.Failure && result.error is ApiError.Unexpected)
     }
 }

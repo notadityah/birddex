@@ -8,8 +8,11 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -26,10 +29,14 @@ class WelcomeViewModelTest {
         /** Null until "read from disk". */
         val stored = MutableStateFlow<Boolean?>(false)
         var markSeenCalls = 0
+        /** Set false to simulate an in-flight disk write that hasn't emitted back yet. */
+        var updateStoredOnMarkSeen = true
         override val seen: Flow<Boolean> = stored.filterNotNull()
         override fun markSeen() {
             markSeenCalls++
-            stored.value = true
+            if (updateStoredOnMarkSeen) {
+                stored.value = true
+            }
         }
     }
 
@@ -39,22 +46,24 @@ class WelcomeViewModelTest {
     @Before fun setUp() = Dispatchers.setMain(UnconfinedTestDispatcher())
     @After fun tearDown() = Dispatchers.resetMain()
 
-    private fun open() = WelcomeViewModel(auth, store)
+    private fun TestScope.open(): WelcomeViewModel = WelcomeViewModel(auth, store).also { vm ->
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.userName.collect {} }
+    }
 
-    @Test fun opensByItselfTheFirstTime() {
+    @Test fun opensByItselfTheFirstTime() = runTest {
         val vm = open()
 
         assertTrue(vm.open.value)
         assertEquals("Jane Doe", vm.userName.value)
     }
 
-    @Test fun notAgainOnceSeen() {
+    @Test fun notAgainOnceSeen() = runTest {
         store.stored.value = true
 
         assertFalse(open().open.value)
     }
 
-    @Test fun waitsForTheFlagToBeRead() {
+    @Test fun waitsForTheFlagToBeRead() = runTest {
         store.stored.value = null
         val vm = open()
         assertFalse(vm.open.value)
@@ -63,7 +72,7 @@ class WelcomeViewModelTest {
         assertTrue(vm.open.value)
     }
 
-    @Test fun waitsForTheServerToConfirmTheSession() {
+    @Test fun waitsForTheServerToConfirmTheSession() = runTest {
         // Launch with a saved session: the tabs show before the server answers.
         auth.state.value = SessionState.Unknown
         val vm = open()
@@ -75,7 +84,7 @@ class WelcomeViewModelTest {
         assertEquals("Jane Doe", vm.userName.value)
     }
 
-    @Test fun closingItRecordsItAndItStaysClosed() {
+    @Test fun closingItRecordsItAndItStaysClosed() = runTest {
         val vm = open()
 
         vm.dismiss()
@@ -85,7 +94,7 @@ class WelcomeViewModelTest {
         assertEquals(true, store.stored.value)
     }
 
-    @Test fun howItWorksShowsItAgain() {
+    @Test fun howItWorksShowsItAgain() = runTest {
         store.stored.value = true
         val vm = open()
 
@@ -96,9 +105,39 @@ class WelcomeViewModelTest {
         assertFalse(vm.open.value)
     }
 
-    @Test fun greetsByEmailWhenThereIsNoName() {
+    @Test fun greetsByEmailWhenThereIsNoName() = runTest {
         auth.state.value = SessionState.SignedIn(auth.user.copy(name = " "))
 
         assertEquals("jane@example.com", open().userName.value)
+    }
+
+    @Test fun resetsOpenOnSignOut() = runTest {
+        val vm = open()
+        assertTrue(vm.open.value)
+
+        auth.state.value = SessionState.SignedOut
+        assertFalse(vm.open.value)
+        assertNull(vm.userName.value)
+
+        // Also closes if reopened manually via "How it works" and then signed out.
+        auth.state.value = SessionState.SignedIn(auth.user)
+        vm.show()
+        assertTrue(vm.open.value)
+
+        auth.state.value = SessionState.SignedOut
+        assertFalse(vm.open.value)
+    }
+
+    @Test fun dismissBeforeSessionResolvesPreventsAutoOpen() = runTest {
+        auth.state.value = SessionState.Unknown
+        store.updateStoredOnMarkSeen = false
+        val vm = open()
+        assertFalse(vm.open.value)
+
+        vm.dismiss()
+        assertEquals(1, store.markSeenCalls)
+
+        auth.state.value = SessionState.SignedIn(auth.user)
+        assertFalse(vm.open.value)
     }
 }

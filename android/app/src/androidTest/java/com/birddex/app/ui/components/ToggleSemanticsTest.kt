@@ -4,13 +4,15 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsOn
-import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.unit.dp
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.birddex.app.data.birds.Bird
 import com.birddex.app.ui.account.AnonymitySetting
@@ -37,6 +39,7 @@ class ToggleSemanticsTest {
         }
         val share = compose.onNodeWithText("Share to Community Gallery")
 
+        share.assertHeightIsAtLeast(48.dp)
         share.assertIsOff()
         share.performClick()
         share.assertIsOn()
@@ -51,6 +54,7 @@ class ToggleSemanticsTest {
         }
         val switch = compose.onNodeWithText("Appear as Anonymous in gallery")
 
+        switch.assertHeightIsAtLeast(48.dp)
         switch.assertIsOff()
         switch.assertIsEnabled()
         switch.performClick()

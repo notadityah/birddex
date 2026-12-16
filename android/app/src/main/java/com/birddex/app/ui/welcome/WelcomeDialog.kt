@@ -3,7 +3,6 @@ package com.birddex.app.ui.welcome
 import androidx.annotation.DrawableRes
 import androidx.annotation.StringRes
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,16 +16,20 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.birddex.app.R
+import com.birddex.app.ui.components.BirdDexPreview
+import com.birddex.app.ui.theme.BirdDexTheme
 
 /** One of the three steps (website: constants/onboardingSteps.js). */
 private data class WelcomeStep(@DrawableRes val icon: Int, @StringRes val title: Int, @StringRes val body: Int)
@@ -55,6 +58,7 @@ fun WelcomeDialog(
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(
                     if (name != null) stringResource(R.string.welcome_title, name) else stringResource(R.string.welcome_title_no_name),
+                    modifier = Modifier.semantics { heading() },
                 )
                 Text(
                     stringResource(R.string.welcome_subtitle),
@@ -75,23 +79,27 @@ fun WelcomeDialog(
             }
         },
         confirmButton = { Button(onClick = onTryDetect) { Text(stringResource(R.string.welcome_try_detect)) } },
-        dismissButton = { OutlinedButton(onClick = onExplore) { Text(stringResource(R.string.welcome_explore)) } },
+        dismissButton = { TextButton(onClick = onExplore) { Text(stringResource(R.string.welcome_explore)) } },
     )
 }
 
 @Composable
 private fun StepRow(step: WelcomeStep) {
-    val accent = MaterialTheme.colorScheme.secondary
+    val colors = MaterialTheme.colorScheme
     Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
         Box(
             modifier = Modifier
                 .size(44.dp)
-                .background(accent.copy(alpha = 0.1f), CircleShape)
-                .border(2.dp, accent, CircleShape),
+                .background(colors.secondaryContainer, CircleShape),
             contentAlignment = Alignment.Center,
         ) {
             // Decorative: the title next to it says the same.
-            Icon(painterResource(step.icon), contentDescription = null, tint = accent, modifier = Modifier.size(20.dp))
+            Icon(
+                painterResource(step.icon),
+                contentDescription = null,
+                tint = colors.onSecondaryContainer,
+                modifier = Modifier.size(20.dp),
+            )
         }
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             // The dialog's body text is grey; the website's step titles are dark and bold.
@@ -107,5 +115,18 @@ private fun StepRow(step: WelcomeStep) {
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
+    }
+}
+
+@BirdDexPreview
+@Composable
+private fun WelcomeDialogPreview() {
+    BirdDexTheme {
+        WelcomeDialog(
+            name = "Jane",
+            onExplore = {},
+            onTryDetect = {},
+            onDismiss = {},
+        )
     }
 }

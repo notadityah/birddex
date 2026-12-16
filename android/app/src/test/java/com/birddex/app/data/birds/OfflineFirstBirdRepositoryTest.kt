@@ -1,5 +1,6 @@
 package com.birddex.app.data.birds
 
+import android.database.sqlite.SQLiteException
 import com.birddex.app.data.network.ApiClients
 import com.birddex.app.data.network.ApiError
 import com.birddex.app.data.network.ApiResult
@@ -148,5 +149,24 @@ class OfflineFirstBirdRepositoryTest {
         assertEquals(Rarity.Rare, Rarity.from(" RARE "))
         assertEquals(Rarity.Uncommon, Rarity.from("uncommon"))
         assertEquals(Rarity.Common, Rarity.from(null))
+    }
+
+    @Test fun refreshReturnsFailureInsteadOfCrashingOnSqliteError() = runBlocking {
+        val failingDao = object : BirdDao by dao {
+            override suspend fun replaceAll(birds: List<BirdEntity>) {
+                throw SQLiteException("disk full")
+            }
+        }
+        val baseUrl = server.url("/").toString()
+        val client = ApiClients.okHttpClient(baseUrl, CookieJar.NO_COOKIES, userAgent = "test", debugLogging = false)
+        val failingRepo = OfflineFirstBirdRepository(
+            ApiClients.retrofit(baseUrl, client).create<BirdDexApi>(),
+            failingDao,
+            ApiClients.json,
+        )
+        respond(200, liveResponse)
+
+        val result = failingRepo.refresh()
+        assertTrue(result is ApiResult.Failure && result.error is ApiError.Unexpected)
     }
 }

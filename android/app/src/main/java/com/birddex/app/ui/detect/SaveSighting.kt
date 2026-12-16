@@ -2,9 +2,11 @@ package com.birddex.app.ui.detect
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
@@ -29,10 +31,13 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
@@ -67,7 +72,11 @@ fun SightingSaver(
     OutlinedCard(modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(stringResource(R.string.save_title), style = MaterialTheme.typography.titleMedium)
+                Text(
+                    stringResource(R.string.save_title),
+                    style = MaterialTheme.typography.titleMedium,
+                    modifier = Modifier.semantics { heading() },
+                )
                 Text(
                     withBold(stringResource(R.string.save_detected, bird.name), bird.name),
                     style = MaterialTheme.typography.bodyMedium,
@@ -101,7 +110,10 @@ fun SightingSaver(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .toggleable(value = share, enabled = !saving, role = Role.Checkbox, onValueChange = { share = it }),
+                    .heightIn(min = 48.dp)
+                    .clip(MaterialTheme.shapes.small)
+                    .toggleable(value = share, enabled = !saving, role = Role.Checkbox, onValueChange = { share = it })
+                    .padding(vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Checkbox(checked = share, onCheckedChange = null, enabled = !saving)
@@ -152,7 +164,11 @@ fun SightingSaved(
             tint = MaterialTheme.colorScheme.primary,
             modifier = Modifier.size(64.dp),
         )
-        Text(stringResource(R.string.saved_title), style = MaterialTheme.typography.headlineSmall)
+        Text(
+            stringResource(R.string.saved_title),
+            style = MaterialTheme.typography.headlineSmall,
+            modifier = Modifier.semantics { heading() },
+        )
         Text(
             withBold(stringResource(R.string.saved_body, bird.name), bird.name),
             style = MaterialTheme.typography.bodyLarge,
@@ -176,11 +192,19 @@ fun SightingSaved(
                 }
                 LinearProgressIndicator(
                     progress = { dex.found.toFloat() / dex.total },
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clearAndSetSemantics {},
                 )
             }
         }
-        Row(horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.padding(top = 8.dp)) {
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterHorizontally),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 8.dp),
+        ) {
             Button(onClick = onOpenDex) { Text(stringResource(R.string.view_in_mydex)) }
             OutlinedButton(onClick = onDetectAnother) { Text(stringResource(R.string.detect_another)) }
         }

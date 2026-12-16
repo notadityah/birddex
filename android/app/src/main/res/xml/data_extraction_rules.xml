@@ -4,12 +4,14 @@
 <data-extraction-rules>
     <cloud-backup>
         <exclude domain="file" path="datastore/cookies.preferences_pb" />
+        <exclude domain="file" path="datastore/cookies.preferences_pb.tmp" />
         <exclude domain="database" path="birddex.db" />
         <exclude domain="database" path="birddex.db-wal" />
         <exclude domain="database" path="birddex.db-shm" />
     </cloud-backup>
     <device-transfer>
         <exclude domain="file" path="datastore/cookies.preferences_pb" />
+        <exclude domain="file" path="datastore/cookies.preferences_pb.tmp" />
         <exclude domain="database" path="birddex.db" />
         <exclude domain="database" path="birddex.db-wal" />
         <exclude domain="database" path="birddex.db-shm" />

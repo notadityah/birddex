@@ -31,14 +31,18 @@ sealed interface EmailLink {
         const val VERIFY_PATH = "/api/auth/verify-email"
         const val RESET_PATH_PREFIX = "/api/auth/reset-password/"
 
-        /** The link in [url], or null if it isn't a BirdDex email link for [siteHost]. */
-        fun parse(url: String?, siteHost: String): EmailLink? {
+        /**
+         * The link in [url], or null if it isn't a BirdDex email link for [siteHost].
+         * [sitePort] defaults to `-1` (no explicit port on standard HTTPS URLs).
+         */
+        fun parse(url: String?, siteHost: String, sitePort: Int = -1): EmailLink? {
             val uri = try {
                 URI(url ?: return null)
             } catch (_: URISyntaxException) {
                 return null
             }
             if (uri.scheme != "https" || !uri.host.equals(siteHost, ignoreCase = true)) return null
+            if (uri.port != sitePort || uri.userInfo != null) return null
             val path = uri.path ?: return null
             return when {
                 path == VERIFY_PATH ->
@@ -49,12 +53,18 @@ sealed interface EmailLink {
             }
         }
 
-        private fun queryParam(rawQuery: String?, name: String): String? =
-            rawQuery?.split('&')?.firstNotNullOfOrNull { pair ->
-                val key = pair.substringBefore('=')
+        internal fun queryParam(rawQuery: String?, name: String): String? {
+            val rawValue = rawQuery?.split('&')
+                ?.firstOrNull { it.substringBefore('=') == name }
+                ?.substringAfter('=', "")
+                ?: return null
+            return try {
                 // The Charset overload is API 33+; minSdk is 26.
-                if (key == name) URLDecoder.decode(pair.substringAfter('=', ""), "UTF-8") else null
+                URLDecoder.decode(rawValue, "UTF-8")
+            } catch (_: IllegalArgumentException) {
+                null
             }
+        }
 
         private val json = Json { ignoreUnknownKeys = true }
 

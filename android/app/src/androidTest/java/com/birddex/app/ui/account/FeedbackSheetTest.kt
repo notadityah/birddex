@@ -1,8 +1,11 @@
 package com.birddex.app.ui.account
 
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.platform.AccessibilityManager
+import androidx.compose.ui.platform.LocalAccessibilityManager
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
-import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
@@ -46,11 +49,66 @@ class FeedbackSheetTest {
 
     @Test fun thanksThenClosesItself() {
         var dismissed = false
-        compose.setContent { FeedbackSheet(FeedbackUiState(sent = true), onSend = { _, _ -> }, onDismiss = { dismissed = true }) }
+        compose.setContent {
+            CompositionLocalProvider(LocalAccessibilityManager provides null) {
+                FeedbackSheet(FeedbackUiState(sent = true), onSend = { _, _ -> }, onDismiss = { dismissed = true })
+            }
+        }
 
         compose.onNodeWithText("Thanks for your feedback!").assertIsDisplayed()
         compose.mainClock.advanceTimeBy(2_100)
         compose.waitForIdle()
         assertEquals(true, dismissed)
+    }
+
+    @Test fun thanksRespectsExtendedAccessibilityTimeout() {
+        var dismissed = false
+        val extendedAccessibility = object : AccessibilityManager {
+            override fun calculateRecommendedTimeoutMillis(
+                originalTimeoutMillis: Long,
+                containsIcons: Boolean,
+                containsText: Boolean,
+                containsControls: Boolean,
+            ): Long = 10_000L
+        }
+        compose.setContent {
+            CompositionLocalProvider(LocalAccessibilityManager provides extendedAccessibility) {
+                FeedbackSheet(FeedbackUiState(sent = true), onSend = { _, _ -> }, onDismiss = { dismissed = true })
+            }
+        }
+
+        compose.onNodeWithText("Thanks for your feedback!").assertIsDisplayed()
+        compose.mainClock.advanceTimeBy(2_100)
+        compose.waitForIdle()
+        assertEquals(false, dismissed)
+        compose.onNodeWithText("Thanks for your feedback!").assertIsDisplayed()
+
+        compose.mainClock.advanceTimeBy(8_000)
+        compose.waitForIdle()
+        assertEquals(true, dismissed)
+    }
+
+    @Test fun doneButtonDismissesThanksImmediately() {
+        var dismissed = false
+        compose.setContent { FeedbackSheet(FeedbackUiState(sent = true), onSend = { _, _ -> }, onDismiss = { dismissed = true }) }
+
+        compose.onNodeWithText("Done").assertIsDisplayed().performClick()
+        compose.waitForIdle()
+        assertEquals(true, dismissed)
+    }
+
+    @Test fun typingClearsEmptyMessageError() {
+        var cleared = false
+        compose.setContent {
+            FeedbackSheet(
+                state = FeedbackUiState(error = FeedbackError.EmptyMessage),
+                onSend = { _, _ -> },
+                onDismiss = {},
+                onClearError = { cleared = true },
+            )
+        }
+
+        compose.onNodeWithText("Message").performTextInput("A")
+        assertEquals(true, cleared)
     }
 }

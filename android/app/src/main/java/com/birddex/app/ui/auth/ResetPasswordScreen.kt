@@ -9,13 +9,18 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.autofill.ContentType
+import androidx.compose.ui.platform.LocalAutofillManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
@@ -34,6 +39,14 @@ fun ResetPasswordScreen(
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val keyboard = LocalSoftwareKeyboardController.current
+    val autofillManager = LocalAutofillManager.current
+
+    LaunchedEffect(state.done) {
+        if (state.done) {
+            autofillManager?.commit()
+        }
+    }
+
     val submit = {
         keyboard?.hide()
         viewModel.submit()
@@ -53,7 +66,11 @@ fun ResetPasswordScreen(
                     modifier = Modifier.size(64.dp),
                 )
             }
-            Text(stringResource(R.string.reset_done), style = MaterialTheme.typography.bodyLarge)
+            Text(
+                text = stringResource(R.string.reset_done),
+                style = MaterialTheme.typography.bodyLarge,
+                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+            )
             Button(onClick = onSignIn, modifier = Modifier.fillMaxWidth()) {
                 Text(stringResource(R.string.sign_in))
             }
@@ -68,6 +85,7 @@ fun ResetPasswordScreen(
                 label = R.string.field_new_password,
                 error = state.passwordError,
                 contentType = ContentType.NewPassword,
+                enabled = !state.loading,
                 imeAction = ImeAction.Next,
             )
             PasswordTextField(
@@ -76,6 +94,9 @@ fun ResetPasswordScreen(
                 label = R.string.field_confirm_password,
                 error = state.confirmPasswordError,
                 contentType = ContentType.NewPassword,
+                enabled = !state.loading,
+                showPasswordDescription = R.string.a11y_show_confirm_password,
+                hidePasswordDescription = R.string.a11y_hide_confirm_password,
                 onDone = submit,
             )
             LoadingButton(

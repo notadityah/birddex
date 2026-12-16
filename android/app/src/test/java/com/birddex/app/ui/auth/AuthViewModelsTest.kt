@@ -4,6 +4,8 @@ import androidx.lifecycle.SavedStateHandle
 import com.birddex.app.R
 import com.birddex.app.data.auth.AuthError
 import com.birddex.app.data.auth.AuthResult
+import com.birddex.app.data.auth.AuthUser
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
@@ -11,6 +13,7 @@ import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -80,9 +83,23 @@ class AuthViewModelsTest {
         assertEquals("jane@example.com", login(email = "jane@example.com").state.value.email)
     }
 
+    @Test fun loginPersistsEmailInSavedStateHandleWithoutPassword() {
+        val handle = SavedStateHandle()
+        val first = LoginViewModel(repo, handle)
+        first.onEmailChange("jane@example.com")
+        first.onPasswordChange("secret123")
+
+        val restored = LoginViewModel(repo, handle)
+        assertEquals("jane@example.com", restored.state.value.email)
+        assertEquals("", restored.state.value.password)
+    }
+
     // --- Register ---
 
-    private fun filledRegister() = RegisterViewModel(repo).apply {
+    private fun register(handle: SavedStateHandle = SavedStateHandle()) =
+        RegisterViewModel(repo, handle)
+
+    private fun filledRegister() = register().apply {
         onNameChange("Jane Doe")
         onEmailChange("jane@example.com ")
         onPasswordChange("secret123")
@@ -90,7 +107,7 @@ class AuthViewModelsTest {
     }
 
     @Test fun registerChecksEveryFieldBeforeCallingServer() {
-        val vm = RegisterViewModel(repo)
+        val vm = register()
         vm.onPasswordChange("short")
         vm.onConfirmPasswordChange("different")
         vm.submit()
@@ -125,18 +142,35 @@ class AuthViewModelsTest {
         assertNull(vm.state.value.registeredEmail)
     }
 
+    @Test fun registerPersistsNameAndEmailWithoutPasswords() {
+        val handle = SavedStateHandle()
+        val first = register(handle)
+        first.onNameChange("Jane Doe")
+        first.onEmailChange("jane@example.com")
+        first.onPasswordChange("secret123")
+        first.onConfirmPasswordChange("secret123")
+
+        val restored = register(handle)
+        with(restored.state.value) {
+            assertEquals("Jane Doe", name)
+            assertEquals("jane@example.com", email)
+            assertEquals("", password)
+            assertEquals("", confirmPassword)
+        }
+    }
+
     // --- Google ---
 
     @Test fun googleTokenSignsIn() {
         val vm = GoogleSignInViewModel(repo)
-        vm.onStarted()
+        assertTrue(vm.onStarted())
         assertTrue(vm.state.value.loading)
 
         vm.onIdTokenResult(GoogleIdTokenResult.Token("id.token"))
 
         assertEquals(listOf("id.token"), repo.googleCalls)
         assertTrue(vm.state.value.signedIn)
-        assertTrue(!vm.state.value.loading)
+        assertFalse(vm.state.value.loading)
     }
 
     @Test fun googleSheetClosedIsNotAnError() {
@@ -153,6 +187,49 @@ class AuthViewModelsTest {
         vm.onStarted()
         vm.onIdTokenResult(GoogleIdTokenResult.NoGoogleAccount)
         assertEquals(GoogleSignInError.NoGoogleAccount, vm.state.value.error)
+    }
+
+    @Test fun googleDeviceFailureShowsErrorAndClearsLoading() {
+        val vm = GoogleSignInViewModel(repo)
+        vm.onStarted()
+        vm.onIdTokenResult(GoogleIdTokenResult.Failed("Play services error"))
+
+        assertEquals(GoogleSignInError.DeviceFailure, vm.state.value.error)
+        assertFalse(vm.state.value.loading)
+        assertTrue(repo.googleCalls.isEmpty())
+    }
+
+    @Test fun googleOnCancelledResetsLoading() {
+        val vm = GoogleSignInViewModel(repo)
+        assertTrue(vm.onStarted())
+        assertTrue(vm.state.value.loading)
+
+        vm.onCancelled()
+
+        assertFalse(vm.state.value.loading)
+        assertNull(vm.state.value.error)
+        assertTrue(vm.onStarted())
+    }
+
+    @Test fun googleGuardsAgainstDuplicateLaunchesWhileInFlight() {
+        val pending = CompletableDeferred<AuthResult<AuthUser>>()
+        repo.onSignInWithGoogle = { pending.await() }
+        val vm = GoogleSignInViewModel(repo)
+
+        assertTrue(vm.onStarted())
+        assertFalse(vm.onStarted())
+
+        vm.onIdTokenResult(GoogleIdTokenResult.Token("first.token"))
+        vm.onIdTokenResult(GoogleIdTokenResult.Token("second.token"))
+        // Rotation while the server sign-in is in flight must not prematurely clear loading.
+        vm.onCancelled()
+
+        assertEquals(listOf("first.token"), repo.googleCalls)
+        assertTrue(vm.state.value.loading)
+
+        pending.complete(AuthResult.Success(repo.user))
+        assertTrue(vm.state.value.signedIn)
+        assertFalse(vm.state.value.loading)
     }
 
     @Test fun googleTokenRejectedByServer() {
@@ -194,6 +271,20 @@ class AuthViewModelsTest {
 
         assertEquals(AuthError.PasswordResetUnavailable, vm.state.value.error)
         assertNull(vm.state.value.sentTo)
+    }
+
+    @Test fun forgotPasswordPersistsEmailAndSentToInSavedStateHandle() {
+        val handle = SavedStateHandle()
+        val first = ForgotPasswordViewModel(repo, handle)
+        first.onEmailChange("jane@example.com ")
+
+        val restoredBeforeSubmit = ForgotPasswordViewModel(repo, handle)
+        assertEquals("jane@example.com ", restoredBeforeSubmit.state.value.email)
+        assertNull(restoredBeforeSubmit.state.value.sentTo)
+
+        restoredBeforeSubmit.submit()
+        val restoredAfterSubmit = ForgotPasswordViewModel(repo, handle)
+        assertEquals("jane@example.com", restoredAfterSubmit.state.value.sentTo)
     }
 
     // --- Verify email ---

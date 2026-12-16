@@ -21,6 +21,7 @@ import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 
@@ -59,9 +60,12 @@ class GalleryViewModelTest {
     @Before fun setUp() = Dispatchers.setMain(UnconfinedTestDispatcher())
     @After fun tearDown() = Dispatchers.resetMain()
 
-    private fun TestScope.open(): GalleryViewModel =
-        GalleryViewModel(gallery, birds, ApiClients.json, savedState).also { vm ->
-            backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.feed.collect {} }
+    private fun TestScope.open(stateHandle: SavedStateHandle = savedState): GalleryViewModel =
+        GalleryViewModel(gallery, birds, ApiClients.json, stateHandle).also { vm ->
+            val dispatcher = UnconfinedTestDispatcher(testScheduler)
+            backgroundScope.launch(dispatcher) { vm.feed.collect {} }
+            backgroundScope.launch(dispatcher) { vm.birdOptions.collect {} }
+            backgroundScope.launch(dispatcher) { vm.openSighting.collect {} }
         }
 
     @Test fun startsWithAllBirds() = runTest {
@@ -98,6 +102,33 @@ class GalleryViewModelTest {
 
         restored.close()
         assertNull(restored.openSighting.value)
+    }
+
+    @Test fun openSightingInitialValueIsDecodedSynchronouslyWithoutCollector() = runTest {
+        val restoredState = SavedStateHandle(
+            mapOf("gallery_open_sighting" to ApiClients.json.encodeToString(sighting)),
+        )
+        val vm = GalleryViewModel(gallery, birds, ApiClients.json, restoredState)
+
+        assertEquals(sighting, vm.openSighting.value)
+    }
+
+    @Test fun malformedSavedOpenSightingDecodesAsNull() = runTest {
+        val corruptedState = SavedStateHandle(mapOf("gallery_open_sighting" to "{not-json"))
+        val vm = GalleryViewModel(gallery, birds, ApiClients.json, corruptedState)
+
+        assertNull(vm.openSighting.value)
+    }
+
+    @Test fun birdOptionsUsesWhileSubscribedSharing() = runTest {
+        birds.saved.value = listOf(magpie)
+        val vm = GalleryViewModel(gallery, birds, ApiClients.json, savedState)
+
+        // Not collected yet: initial empty value until a UI collector subscribes.
+        assertTrue(vm.birdOptions.value.isEmpty())
+
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.birdOptions.collect {} }
+        assertEquals(listOf(magpie), vm.birdOptions.value)
     }
 
     @Test fun birdsAreFetchedForTheMenuOnlyIfNoneAreSaved() = runTest {

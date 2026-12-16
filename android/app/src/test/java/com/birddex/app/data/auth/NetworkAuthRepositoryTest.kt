@@ -3,11 +3,16 @@ package com.birddex.app.data.auth
 import com.birddex.app.data.network.ApiClients
 import com.birddex.app.data.network.AuthApi
 import com.birddex.app.data.network.PersistentCookieJar
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import mockwebserver3.Dispatcher
 import mockwebserver3.MockResponse
 import mockwebserver3.MockWebServer
 import mockwebserver3.RecordedRequest
@@ -32,7 +37,9 @@ class NetworkAuthRepositoryTest {
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private lateinit var baseUrl: String
     private lateinit var cookieJar: PersistentCookieJar
+    private lateinit var sessionExpiry: SessionExpiry
     private lateinit var client: OkHttpClient
+    private lateinit var api: AuthApi
     private lateinit var repo: NetworkAuthRepository
 
     private val userJson =
@@ -43,15 +50,16 @@ class NetworkAuthRepositoryTest {
         baseUrl = server.url("/").toString()
         val storeFile = tmp.newFolder().resolve("cookies.preferences_pb")
         cookieJar = PersistentCookieJar(PersistentCookieJar.createStore(scope) { storeFile })
-        val sessionExpiry = SessionExpiry()
+        sessionExpiry = SessionExpiry()
         client = ApiClients.okHttpClient(
             baseUrl,
             cookieJar,
             userAgent = "test",
             debugLogging = false,
-            onUnauthorized = sessionExpiry::onUnauthorized,
+            currentSessionGeneration = sessionExpiry::currentSessionGeneration,
+            onSessionExpired = sessionExpiry::onSessionExpired,
         )
-        val api = ApiClients.retrofit(baseUrl, client).create<AuthApi>()
+        api = ApiClients.retrofit(baseUrl, client).create<AuthApi>()
         repo = NetworkAuthRepository(
             api,
             cookieJar,
@@ -329,6 +337,170 @@ class NetworkAuthRepositoryTest {
 
         assertTrue(repo.sessionState.value is SessionState.SignedIn)
         assertEquals(listOf("better-auth.session_token"), storedCookieNames())
+    }
+
+    @Test fun stale401FromPreviousSessionDoesNotSignOutNewSession() = runBlocking {
+        val sightingsStarted = CountDownLatch(1)
+        val releaseSightings401 = CountDownLatch(1)
+        val user2Json =
+            """{"id":"u2","name":"Second","email":"u2@example.com","emailVerified":true,"createdAt":"2026-11-19T00:00:00Z"}"""
+
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.url.encodedPath) {
+                "/api/auth/sign-in/email" -> {
+                    val isSecond = request.bodyText().contains("u2@example.com")
+                    val cookieVal = if (isSecond) "new.sig" else "old.sig"
+                    val user = if (isSecond) user2Json else userJson
+                    MockResponse.Builder()
+                        .code(200)
+                        .addHeader("Content-Type", "application/json")
+                        .addHeader("Set-Cookie", "better-auth.session_token=$cookieVal; Max-Age=604800; Path=/; HttpOnly")
+                        .body("""{"redirect":false,"token":"tok","user":$user}""")
+                        .build()
+                }
+                "/api/auth/sign-out" -> MockResponse.Builder()
+                    .code(200)
+                    .addHeader("Content-Type", "application/json")
+                    .body("""{"success":true}""")
+                    .build()
+                "/api/sightings" -> {
+                    sightingsStarted.countDown()
+                    releaseSightings401.await(5, TimeUnit.SECONDS)
+                    MockResponse.Builder()
+                        .code(401)
+                        .addHeader("Content-Type", "application/json")
+                        .body("""{"error":"Unauthorized"}""")
+                        .build()
+                }
+                else -> MockResponse.Builder().code(404).build()
+            }
+        }
+
+        repo.signIn("t@example.com", "pw")
+        val staleCall = launch(Dispatchers.IO) {
+            client.newCall(Request.Builder().url(server.url("/api/sightings")).build()).execute().close()
+        }
+        assertTrue(sightingsStarted.await(5, TimeUnit.SECONDS))
+
+        // Sign out and sign in as a different user before the stale 401 comes back.
+        repo.signOut()
+        val secondResult = repo.signIn("u2@example.com", "pw") as AuthResult.Success
+
+        releaseSightings401.countDown()
+        staleCall.join()
+
+        assertEquals(SessionState.SignedIn(secondResult.value), repo.sessionState.value)
+        assertEquals(
+            listOf("new.sig"),
+            cookieJar.loadForRequest(server.url("/api/sightings")).map { it.value },
+        )
+    }
+
+    @Test fun refreshSessionNullClearsSavedCookieBeforeSignedOut() = runBlocking {
+        signInWithCookie()
+        respond(200, "null")
+
+        assertEquals(AuthResult.Success(null), repo.refreshSession())
+        assertEquals(SessionState.SignedOut, repo.sessionState.value)
+        assertTrue(storedCookieNames().isEmpty())
+    }
+
+    @Test fun staleRefreshSessionIsIgnoredAfterSignOut() = runBlocking {
+        val refreshStarted = CountDownLatch(1)
+        val releaseRefresh = CountDownLatch(1)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.url.encodedPath) {
+                "/api/auth/sign-in/email" -> MockResponse.Builder()
+                    .code(200)
+                    .addHeader("Content-Type", "application/json")
+                    .addHeader("Set-Cookie", "better-auth.session_token=abc.sig; Max-Age=604800; Path=/; HttpOnly")
+                    .body("""{"redirect":false,"token":"abc","user":$userJson}""")
+                    .build()
+                "/api/auth/get-session" -> {
+                    refreshStarted.countDown()
+                    releaseRefresh.await(5, TimeUnit.SECONDS)
+                    MockResponse.Builder()
+                        .code(200)
+                        .addHeader("Content-Type", "application/json")
+                        .body("""{"session":{"id":"s1","expiresAt":"2026-11-26T00:00:00Z"},"user":$userJson}""")
+                        .build()
+                }
+                "/api/auth/sign-out" -> MockResponse.Builder()
+                    .code(200)
+                    .addHeader("Content-Type", "application/json")
+                    .body("""{"success":true}""")
+                    .build()
+                else -> MockResponse.Builder().code(404).build()
+            }
+        }
+
+        repo.signIn("t@example.com", "pw")
+        val refreshJob = launch(Dispatchers.IO) { repo.refreshSession() }
+        assertTrue(refreshStarted.await(5, TimeUnit.SECONDS))
+
+        repo.signOut()
+        releaseRefresh.countDown()
+        refreshJob.join()
+
+        assertEquals(SessionState.SignedOut, repo.sessionState.value)
+        assertTrue(storedCookieNames().isEmpty())
+    }
+
+    @Test fun signOutClearsLocallyEvenWhenCoroutineIsCancelled() = runBlocking {
+        val signOutStarted = CountDownLatch(1)
+        val releaseSignOut = CountDownLatch(1)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.url.encodedPath) {
+                "/api/auth/sign-in/email" -> MockResponse.Builder()
+                    .code(200)
+                    .addHeader("Content-Type", "application/json")
+                    .addHeader("Set-Cookie", "better-auth.session_token=abc.sig; Max-Age=604800; Path=/; HttpOnly")
+                    .body("""{"redirect":false,"token":"abc","user":$userJson}""")
+                    .build()
+                "/api/auth/sign-out" -> {
+                    signOutStarted.countDown()
+                    releaseSignOut.await(5, TimeUnit.SECONDS)
+                    MockResponse.Builder().code(200).body("""{"success":true}""").build()
+                }
+                else -> MockResponse.Builder().code(404).build()
+            }
+        }
+
+        repo.signIn("t@example.com", "pw")
+        val signOutJob = launch(Dispatchers.IO) { repo.signOut() }
+        assertTrue(signOutStarted.await(5, TimeUnit.SECONDS))
+        signOutJob.cancelAndJoin()
+        releaseSignOut.countDown()
+
+        assertEquals(SessionState.SignedOut, repo.sessionState.value)
+        assertTrue(storedCookieNames().isEmpty())
+    }
+
+    @Test fun signOutTimesOutSlowServerAndStillClearsLocally() = runBlocking {
+        val fastTimeoutRepo = NetworkAuthRepository(
+            api = api,
+            cookieJar = cookieJar,
+            json = ApiClients.json,
+            verifyCallbackUrl = "https://birddex.fun/login",
+            resetPasswordUrl = "https://birddex.fun/reset-password",
+            sessionExpiry = sessionExpiry,
+            signOutTimeoutMs = 150L,
+        )
+        respond(200, """{"redirect":false,"token":"abc","user":$userJson}""", headers = arrayOf(sessionCookie))
+        fastTimeoutRepo.signIn("t@example.com", "pw")
+        server.enqueue(
+            MockResponse.Builder()
+                .code(200)
+                .headersDelay(5, TimeUnit.SECONDS)
+                .addHeader("Content-Type", "application/json")
+                .body("""{"success":true}""")
+                .build(),
+        )
+
+        fastTimeoutRepo.signOut()
+
+        assertEquals(SessionState.SignedOut, fastTimeoutRepo.sessionState.value)
+        assertTrue(storedCookieNames().isEmpty())
     }
 
     // --- interceptors ---

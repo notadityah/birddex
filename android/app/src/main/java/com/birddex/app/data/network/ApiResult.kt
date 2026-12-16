@@ -5,7 +5,8 @@ import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 import retrofit2.HttpException
 import retrofit2.Response
 
@@ -52,10 +53,14 @@ suspend fun <T> apiCall(json: Json, request: suspend () -> T): ApiResult<T> = tr
 fun httpError(response: Response<*>?, json: Json): ApiError {
     val code = response?.code() ?: return ApiError.Unexpected("No response")
     if (code == 401) return ApiError.Unauthorized
-    val message = response.errorBody()?.string()?.let { body ->
+    val body = runCatching { response.errorBody()?.string() }
+        .onFailure { if (it is CancellationException) throw it }
+        .getOrNull()
+    val message = body?.let { raw ->
         runCatching {
-            val obj = json.parseToJsonElement(body) as? JsonObject
-            (obj?.get("error") ?: obj?.get("message"))?.jsonPrimitive?.content
+            val obj = json.parseToJsonElement(raw) as? JsonObject
+            (obj?.get("error") as? JsonPrimitive)?.contentOrNull
+                ?: (obj?.get("message") as? JsonPrimitive)?.contentOrNull
         }.getOrNull()
     }
     return ApiError.Http(code, message)

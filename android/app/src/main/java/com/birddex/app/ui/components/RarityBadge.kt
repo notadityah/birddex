@@ -1,5 +1,7 @@
 package com.birddex.app.ui.components
 
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -10,6 +12,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.birddex.app.R
 import com.birddex.app.data.birds.Rarity
+import com.birddex.app.ui.theme.BirdDexTheme
 
 /** Same colours as the website's rarity badges: grey common, green uncommon, amber rare. */
 @Composable
@@ -26,5 +29,20 @@ fun RarityBadge(rarity: Rarity, modifier: Modifier = Modifier) {
             style = MaterialTheme.typography.labelMedium,
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
         )
+    }
+}
+
+@BirdDexPreview
+@Composable
+private fun RarityBadgePreview() {
+    BirdDexTheme {
+        Surface {
+            Row(
+                modifier = Modifier.padding(16.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Rarity.entries.forEach { RarityBadge(it) }
+            }
+        }
     }
 }

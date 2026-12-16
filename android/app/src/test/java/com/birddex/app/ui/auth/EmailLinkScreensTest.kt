@@ -5,6 +5,7 @@ import com.birddex.app.R
 import com.birddex.app.data.auth.AuthError
 import com.birddex.app.data.auth.AuthResult
 import java.util.Base64
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
@@ -66,6 +67,30 @@ class EmailLinkScreensTest {
         val vm = verify()
         vm.verify()
         assertEquals(1, auth.verifyEmailCalls.size)
+    }
+
+    @Test fun verifyIgnoresDuplicateCallsWhileInFlight() {
+        val firstAttempt = CompletableDeferred<AuthResult<Unit>>()
+        auth.onVerifyEmail = { firstAttempt.await() }
+        val vm = verify()
+
+        assertTrue(vm.state.value.verifying)
+        vm.verify()
+        assertEquals(1, auth.verifyEmailCalls.size)
+
+        firstAttempt.complete(AuthResult.Failure(AuthError.Network))
+        assertEquals(AuthError.Network, vm.state.value.error)
+        assertFalse(vm.state.value.verifying)
+
+        val retryAttempt = CompletableDeferred<AuthResult<Unit>>()
+        auth.onVerifyEmail = { retryAttempt.await() }
+        vm.verify()
+        vm.verify()
+        assertEquals(2, auth.verifyEmailCalls.size)
+
+        retryAttempt.complete(AuthResult.Success(Unit))
+        assertTrue(vm.state.value.verified)
+        assertFalse(vm.state.value.verifying)
     }
 
     // --- reset ---

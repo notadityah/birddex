@@ -24,6 +24,8 @@ import java.io.File
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.TestDispatcher
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
@@ -49,12 +51,15 @@ class DetectViewModelTest {
         private var counter = 0
         var importResult: (() -> ImportResult)? = null
         var importGate: CompletableDeferred<Unit>? = null
+        var cleanupGate: CompletableDeferred<Unit>? = null
         val imported = mutableListOf<String>()
 
         override fun newCameraTarget(): CameraTarget {
             val file = dir.resolve("camera-${counter++}.jpg").apply { createNewFile() }
             return CameraTarget(file, "content://photos/${file.name}")
         }
+
+        override suspend fun newCameraTargetIo(): CameraTarget = newCameraTarget()
 
         override suspend fun importPicked(uri: String): ImportResult {
             imported += uri
@@ -67,7 +72,14 @@ class DetectViewModelTest {
             file.delete()
         }
 
+        override suspend fun deleteIo(file: File) = delete(file)
+
         override fun deleteAllExcept(keep: Set<File>) = CacheDetectPhotoStore.deleteAllExcept(dir, keep)
+
+        override suspend fun deleteAllExceptIo(keep: Set<File>) {
+            cleanupGate?.await()
+            deleteAllExcept(keep)
+        }
     }
 
     /** "Prepares" a photo into its own file name, so tests can tell which photo a result is for. */
@@ -144,10 +156,16 @@ class DetectViewModelTest {
     private val feedback = FakeFeedbackRepository()
     private val savedState = SavedStateHandle()
 
-    @Before fun setUp() = Dispatchers.setMain(UnconfinedTestDispatcher())
+    private lateinit var testDispatcher: TestDispatcher
+
+    @Before fun setUp() {
+        testDispatcher = UnconfinedTestDispatcher()
+        Dispatchers.setMain(testDispatcher)
+    }
+
     @After fun tearDown() = Dispatchers.resetMain()
 
-    private fun open() = DetectViewModel(store, preparer, detector, sightings, birds, feedback, savedState)
+    private fun open() = DetectViewModel(store, preparer, detector, sightings, birds, feedback, savedState, testDispatcher)
 
     /** Which photo the prepared JPEGs were made from (see FakePhotoPreparer). */
     private fun DetectViewModel.preparedFrom(): String? = state.value.prepared?.detectJpeg?.decodeToString()
@@ -157,7 +175,7 @@ class DetectViewModelTest {
 
     // --- camera ---
 
-    @Test fun takenPhotoIsUsed() {
+    @Test fun takenPhotoIsUsed() = runTest {
         val vm = open()
         val uri = vm.prepareCamera()!!
         assertEquals("content://photos/camera-0.jpg", uri)
@@ -169,7 +187,7 @@ class DetectViewModelTest {
         assertNull(vm.state.value.inputError)
     }
 
-    @Test fun backingOutOfTheCameraLeavesNoFile() {
+    @Test fun backingOutOfTheCameraLeavesNoFile() = runTest {
         val vm = open()
         vm.prepareCamera()
 
@@ -180,7 +198,7 @@ class DetectViewModelTest {
         assertTrue(store.dir.list()!!.isEmpty())
     }
 
-    @Test fun cameraThatSavesNothingIsReported() {
+    @Test fun cameraThatSavesNothingIsReported() = runTest {
         val vm = open()
         vm.prepareCamera()
 
@@ -191,7 +209,7 @@ class DetectViewModelTest {
         assertTrue(store.dir.list()!!.isEmpty())
     }
 
-    @Test fun photoTakenWhileTheAppWasKilledIsStillUsed() {
+    @Test fun photoTakenWhileTheAppWasKilledIsStillUsed() = runTest {
         val uri = open().prepareCamera()!!
         cameraWrites(uri)
 
@@ -203,7 +221,7 @@ class DetectViewModelTest {
         assertEquals("camera-0.jpg", restored.state.value.photo?.name)
     }
 
-    @Test fun noCameraAppIsReported() {
+    @Test fun noCameraAppIsReported() = runTest {
         val vm = open()
         vm.prepareCamera()
 
@@ -213,6 +231,16 @@ class DetectViewModelTest {
         assertTrue(store.dir.list()!!.isEmpty())
         vm.onCameraResult(saved = true) // a stray result afterwards does nothing
         assertNull(vm.state.value.photo)
+    }
+
+    @Test fun prepareCameraDeletesAbandonedPendingFile() = runTest {
+        val vm = open()
+        val first = vm.prepareCamera()!!
+        assertTrue(store.dir.resolve(first.substringAfterLast('/')).exists())
+
+        val second = vm.prepareCamera()!!
+        assertFalse(store.dir.resolve(first.substringAfterLast('/')).exists())
+        assertEquals(listOf(second.substringAfterLast('/')), store.dir.list()!!.toList())
     }
 
     // --- photo picker ---
@@ -279,7 +307,7 @@ class DetectViewModelTest {
 
     // --- replacing, clearing, restoring ---
 
-    @Test fun newPhotoReplacesAndDeletesTheOldOne() {
+    @Test fun newPhotoReplacesAndDeletesTheOldOne() = runTest {
         val vm = open()
         vm.onPhotoPicked("content://media/picker/0/1")
         val first = vm.state.value.photo!!
@@ -329,9 +357,25 @@ class DetectViewModelTest {
         assertEquals(listOf("picked-0.jpg"), store.dir.list()!!.toList())
     }
 
+    @Test fun pickingDuringStartupCleanupDoesNotLoseFreshPhoto() = runTest {
+        store.dir.resolve("stale.jpg").writeText("old")
+        val gate = CompletableDeferred<Unit>()
+        store.cleanupGate = gate
+        val vm = open()
+
+        vm.onPhotoPicked("content://media/picker/0/1")
+        assertTrue(vm.state.value.importing)
+        assertTrue(store.imported.isEmpty()) // waits for startup cleanup first
+
+        gate.complete(Unit)
+        assertFalse(vm.state.value.importing)
+        assertEquals("picked-0.jpg", vm.state.value.photo?.name)
+        assertEquals(listOf("picked-0.jpg"), store.dir.list()!!.toList())
+    }
+
     // --- preparing the photo ---
 
-    @Test fun chosenPhotoIsPreparedStraightAway() {
+    @Test fun chosenPhotoIsPreparedStraightAway() = runTest {
         val vm = open()
         vm.onPhotoPicked("content://media/picker/0/1")
 
@@ -384,7 +428,24 @@ class DetectViewModelTest {
         assertNull(open().state.value.photo) // not restored after a restart either
     }
 
-    @Test fun replacedPhotoNeverShowsTheOldResult() {
+    @Test fun unreadablePhotoErrorSurvivesAsyncImportCompletion() = runTest {
+        val gate = CompletableDeferred<Unit>()
+        store.importGate = gate
+        preparer.unreadable = true
+        val vm = open()
+
+        vm.onPhotoPicked("content://media/picker/0/1")
+        assertTrue(vm.state.value.importing)
+
+        gate.complete(Unit)
+        with(vm.state.value) {
+            assertFalse(importing)
+            assertNull(photo)
+            assertEquals(PhotoInputError.Unreadable, inputError)
+        }
+    }
+
+    @Test fun replacedPhotoNeverShowsTheOldResult() = runTest {
         val gate = CompletableDeferred<Unit>()
         preparer.gate = gate
         val vm = open()
@@ -490,7 +551,7 @@ class DetectViewModelTest {
         assertEquals(DetectUiState(), vm.state.value)
     }
 
-    @Test fun newPhotoCancelsTheCallAndStartsFresh() {
+    @Test fun newPhotoCancelsTheCallAndStartsFresh() = runTest {
         detector.gate = CompletableDeferred()
         val vm = withPhoto()
         vm.detect()
@@ -656,7 +717,7 @@ class DetectViewModelTest {
         assertEquals(2, sightings.created.size)
     }
 
-    @Test fun whileSavingNothingElseCanChange() {
+    @Test fun whileSavingNothingElseCanChange() = runTest {
         val vm = detected()
         sightings.gate = CompletableDeferred()
 
@@ -665,11 +726,15 @@ class DetectViewModelTest {
         vm.save("", shareToGallery = false) // double tap
         vm.selectMatch("spotted_turtle_dove")
         vm.clearPhoto()
+        assertNull(vm.prepareCamera())
+        vm.onCameraResult(saved = true)
+        vm.onPhotoPicked("content://media/picker/0/99")
 
         with(vm.state.value) {
             assertEquals(houseSparrow, selectedBird)
             assertTrue(photo!!.exists())
         }
+        assertEquals(1, store.imported.size) // second pick was ignored
         sightings.gate!!.complete(Unit)
         assertEquals(1, sightings.created.size)
         assertEquals(houseSparrow, vm.state.value.saved)
@@ -684,9 +749,10 @@ class DetectViewModelTest {
         assertTrue(sightings.created.isEmpty())
     }
 
-    @Test fun dexProgressCountsSpeciesFound() {
+    @Test fun dexProgressCountsSpeciesFound() = runTest {
         birds.saved.value = listOf(houseSparrow, dove)
         val vm = open()
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.dex.collect {} }
         assertEquals(DexProgress(emptySet(), 2), vm.dex.value)
 
         // Two sparrows count once; a sighting of a bird no longer in the list doesn't count.
@@ -775,6 +841,24 @@ class DetectViewModelTest {
 
         assertEquals(1, feedback.sent.size)
         assertNull(vm.state.value.report) // doesn't pop open again
+    }
+
+    @Test fun closingAndReopeningReportWhileSendingBlocksDuplicatesAndDoesNotClobber() {
+        feedback.gate = CompletableDeferred()
+        val vm = detected()
+        vm.openReport()
+        vm.sendReport("first")
+
+        vm.closeReport()
+        vm.openReport()
+        vm.sendReport("duplicate") // active send blocks duplicate submission
+
+        assertEquals(1, feedback.sent.size)
+        assertEquals(ReportUiState(), vm.state.value.report)
+
+        feedback.gate!!.complete(Unit)
+        // Completion from the closed session must not clobber the reopened sheet.
+        assertEquals(ReportUiState(), vm.state.value.report)
     }
 
     @Test fun newPhotoClosesTheReport() {

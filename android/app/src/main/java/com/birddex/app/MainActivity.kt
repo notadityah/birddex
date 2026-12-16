@@ -1,6 +1,7 @@
 package com.birddex.app
 
 import android.content.Intent
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -31,6 +32,9 @@ class MainActivity : ComponentActivity() {
         // A restored activity already took its link (or still holds it in EmailLinkViewModel).
         if (savedInstanceState == null) openEmailLink(intent)
         enableEdgeToEdge()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            window.isNavigationBarContrastEnforced = false
+        }
         setContent {
             BirdDexTheme {
                 BirdDexApp()

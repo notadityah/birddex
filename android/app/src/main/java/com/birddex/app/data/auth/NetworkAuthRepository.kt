@@ -6,10 +6,12 @@ import com.birddex.app.data.network.UnexpectedHtmlResponseException
 import java.io.IOException
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonNull
@@ -30,38 +32,86 @@ class NetworkAuthRepository(
     private val json: Json,
     private val verifyCallbackUrl: String,
     private val resetPasswordUrl: String,
-    sessionExpiry: SessionExpiry,
+    private val sessionExpiry: SessionExpiry,
+    private val signOutTimeoutMs: Long = SIGN_OUT_TIMEOUT_MS,
 ) : AuthRepository {
 
     private val _sessionState = MutableStateFlow<SessionState>(SessionState.Unknown)
     override val sessionState: StateFlow<SessionState> = _sessionState.asStateFlow()
 
+    // Serializes all reads and writes of (sessionGeneration, _sessionState) atomically.
+    private val stateLock = Any()
+    private var sessionGeneration: Long = 0L
+
     init {
-        sessionExpiry.setListener(::onSessionExpired)
+        sessionExpiry.register(
+            currentGeneration = ::currentGeneration,
+            onSessionExpired = ::onSessionExpired,
+        )
     }
+
+    private fun currentGeneration(): Long = synchronized(stateLock) { sessionGeneration }
 
     override suspend fun restoreSession(): Boolean {
         val stored = withContext(Dispatchers.IO) {
             // "__Secure-better-auth.session_token" over HTTPS, without the prefix over HTTP.
             cookieJar.hasCookie { it.name.endsWith(SESSION_COOKIE) }
         }
-        if (!stored) _sessionState.value = SessionState.SignedOut
+        if (!stored) {
+            synchronized(stateLock) {
+                if (_sessionState.value == SessionState.Unknown) {
+                    _sessionState.value = SessionState.SignedOut
+                }
+            }
+        }
         return stored
     }
 
-    /** A 401 from the API (OkHttp thread): forget the dead session and show sign-in. */
-    private fun onSessionExpired() {
-        if (_sessionState.value == SessionState.SignedOut) return
+    /** A 401 from the API (OkHttp thread): forget the dead session unless a newer session replaced it. */
+    private fun onSessionExpired(expectedGeneration: Long) {
+        val newGeneration = synchronized(stateLock) {
+            if (_sessionState.value == SessionState.SignedOut) return
+            if (sessionGeneration != expectedGeneration) return
+            ++sessionGeneration
+        }
         cookieJar.clear()
-        _sessionState.value = SessionState.SignedOut
+        synchronized(stateLock) {
+            if (sessionGeneration == newGeneration) {
+                _sessionState.value = SessionState.SignedOut
+                sessionExpiry.notifySignedOut(newGeneration)
+            }
+        }
     }
 
     override suspend fun refreshSession(): AuthResult<AuthUser?> {
+        val generation = currentGeneration()
         val result = call { api.getSession() }.then { body ->
             if (body is JsonNull) null else json.decodeFromJsonElement(SessionResponse.serializer(), body).user
         }
         if (result is AuthResult.Success) {
-            _sessionState.value = result.value?.let(SessionState::SignedIn) ?: SessionState.SignedOut
+            val user = result.value
+            if (user != null) {
+                synchronized(stateLock) {
+                    if (sessionGeneration == generation) {
+                        _sessionState.value = SessionState.SignedIn(user)
+                    }
+                }
+            } else {
+                val newGeneration = synchronized(stateLock) {
+                    if (sessionGeneration != generation) null else ++sessionGeneration
+                }
+                if (newGeneration != null) {
+                    withContext(NonCancellable + Dispatchers.IO) {
+                        cookieJar.clear()
+                        synchronized(stateLock) {
+                            if (sessionGeneration == newGeneration) {
+                                _sessionState.value = SessionState.SignedOut
+                                sessionExpiry.notifySignedOut(newGeneration)
+                            }
+                        }
+                    }
+                }
+            }
         }
         return result
     }
@@ -69,14 +119,24 @@ class NetworkAuthRepository(
     override suspend fun signIn(email: String, password: String): AuthResult<AuthUser> {
         val result = call { api.signInEmail(SignInEmailRequest(email.trim(), password, rememberMe = true)) }
             .then { it.user }
-        if (result is AuthResult.Success) _sessionState.value = SessionState.SignedIn(result.value)
+        if (result is AuthResult.Success) {
+            synchronized(stateLock) {
+                sessionGeneration++
+                _sessionState.value = SessionState.SignedIn(result.value)
+            }
+        }
         return result
     }
 
     override suspend fun signInWithGoogle(idToken: String): AuthResult<AuthUser> {
         val request = SocialIdTokenSignInRequest(provider = "google", idToken = SocialIdTokenSignInRequest.IdToken(idToken))
         val result = call { api.signInSocial(request) }.then { it.user }
-        if (result is AuthResult.Success) _sessionState.value = SessionState.SignedIn(result.value)
+        if (result is AuthResult.Success) {
+            synchronized(stateLock) {
+                sessionGeneration++
+                _sessionState.value = SessionState.SignedIn(result.value)
+            }
+        }
         return result
     }
 
@@ -100,14 +160,28 @@ class NetworkAuthRepository(
             .then { it.close() }
 
     override suspend fun signOut() {
-        // Best effort on the server (it also expires the cookie); local sign-out always happens.
-        (call { api.signOut() } as? AuthResult.Success)?.value?.close()
-        withContext(Dispatchers.IO) { cookieJar.clear() }
-        _sessionState.value = SessionState.SignedOut
+        try {
+            // Best effort on the server (it also expires the cookie); local sign-out always happens.
+            withTimeoutOrNull(signOutTimeoutMs) {
+                (call { api.signOut() } as? AuthResult.Success)?.value?.close()
+            }
+        } finally {
+            withContext(NonCancellable + Dispatchers.IO) {
+                val newGeneration = synchronized(stateLock) { ++sessionGeneration }
+                cookieJar.clear()
+                synchronized(stateLock) {
+                    if (sessionGeneration == newGeneration) {
+                        _sessionState.value = SessionState.SignedOut
+                        sessionExpiry.notifySignedOut(newGeneration)
+                    }
+                }
+            }
+        }
     }
 
     private companion object {
         const val SESSION_COOKIE = "better-auth.session_token"
+        const val SIGN_OUT_TIMEOUT_MS = 5_000L
     }
 
     /**
@@ -118,8 +192,12 @@ class NetworkAuthRepository(
         val response = request()
         val body = response.body()
         when {
-            !response.isSuccessful ->
-                AuthResult.Failure(mapAuthError(response.code(), response.errorBody()?.string(), json, emailLink))
+            !response.isSuccessful -> {
+                val errorBody = runCatching { response.errorBody()?.string() }
+                    .onFailure { if (it is CancellationException) throw it }
+                    .getOrNull()
+                AuthResult.Failure(mapAuthError(response.code(), errorBody, json, emailLink))
+            }
             body == null -> AuthResult.Failure(AuthError.Unexpected(response.code(), "Empty response"))
             else -> AuthResult.Success(body)
         }

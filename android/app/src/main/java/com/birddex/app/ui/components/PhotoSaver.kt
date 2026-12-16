@@ -56,22 +56,30 @@ class PhotoSaver(private val context: Context) {
         }
         val uri = resolver.insert(MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), values)
             ?: return false
-        val written = resolver.openOutputStream(uri)?.use { it.write(bytes); true } ?: false
-        if (!written) {
-            resolver.delete(uri, null, null)
-            return false
+        return try {
+            val written = resolver.openOutputStream(uri)?.use {
+                it.write(bytes)
+                true
+            } ?: false
+            if (!written) {
+                resolver.delete(uri, null, null)
+                return false
+            }
+            values.clear()
+            values.put(MediaStore.Images.Media.IS_PENDING, 0)
+            resolver.update(uri, values, null, null)
+            true
+        } catch (t: Throwable) {
+            runCatching { resolver.delete(uri, null, null) }
+            throw t
         }
-        values.clear()
-        values.put(MediaStore.Images.Media.IS_PENDING, 0)
-        resolver.update(uri, values, null, null)
-        return true
     }
 
     @Suppress("DEPRECATION") // the only way on Android 8–9
     private fun saveToFile(bytes: ByteArray, fileName: String, mimeType: String): Boolean {
         val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES), FOLDER)
         if (!dir.exists() && !dir.mkdirs()) return false
-        val file = File(dir, fileName)
+        val file = uniqueFile(dir, fileName)
         file.writeBytes(bytes)
         MediaScannerConnection.scanFile(context, arrayOf(file.path), arrayOf(mimeType), null)
         return true
@@ -90,5 +98,23 @@ class PhotoSaver(private val context: Context) {
         /** e.g. "BirdDex-house_sparrow-2026-08-06.jpg". */
         fun fileName(slug: String, localDate: String, imageKey: String): String =
             "BirdDex-$slug-$localDate.${imageKey.substringAfterLast('.', "jpg").lowercase()}"
+
+        /**
+         * Returns [fileName] inside [dir] if unused, otherwise appends `-2`, `-3`, … before the
+         * extension so saving another photo from the same day never overwrites an existing one.
+         */
+        internal fun uniqueFile(dir: File, fileName: String): File {
+            val candidate = File(dir, fileName)
+            if (!candidate.exists()) return candidate
+            val dot = fileName.lastIndexOf('.')
+            val stem = if (dot > 0) fileName.substring(0, dot) else fileName
+            val ext = if (dot > 0) fileName.substring(dot) else ""
+            var suffix = 2
+            while (true) {
+                val next = File(dir, "$stem-$suffix$ext")
+                if (!next.exists()) return next
+                suffix++
+            }
+        }
     }
 }

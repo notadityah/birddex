@@ -4,9 +4,11 @@ import androidx.annotation.StringRes
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import androidx.navigation.toRoute
 import com.birddex.app.data.auth.AuthError
 import com.birddex.app.data.auth.AuthRepository
 import com.birddex.app.data.auth.AuthResult
+import com.birddex.app.ui.navigation.LoginRoute
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -35,14 +37,22 @@ sealed interface LoginOutcome {
 @HiltViewModel
 class LoginViewModel @Inject constructor(
     private val auth: AuthRepository,
-    savedStateHandle: SavedStateHandle,
+    private val savedStateHandle: SavedStateHandle,
 ) : ViewModel() {
 
-    // LoginRoute.email, so "Already verified? Sign in" arrives with the email filled in.
-    private val _state = MutableStateFlow(LoginUiState(email = savedStateHandle.get<String>("email").orEmpty()))
+    // LoginRoute.email (also survives process death); falls back to raw key in pure JVM tests
+    // where Navigation's Bundle-backed RouteDecoder returns null.
+    private val initialEmail: String = runCatching { savedStateHandle.toRoute<LoginRoute>().email }
+        .getOrNull()
+        ?: savedStateHandle.get<String>(KEY_EMAIL).orEmpty()
+
+    private val _state = MutableStateFlow(LoginUiState(email = initialEmail))
     val state: StateFlow<LoginUiState> = _state.asStateFlow()
 
-    fun onEmailChange(value: String) = _state.update { it.copy(email = value, emailError = null, error = null) }
+    fun onEmailChange(value: String) {
+        savedStateHandle[KEY_EMAIL] = value
+        _state.update { it.copy(email = value, emailError = null, error = null) }
+    }
 
     fun onPasswordChange(value: String) = _state.update { it.copy(password = value, passwordError = null, error = null) }
 
@@ -72,4 +82,8 @@ class LoginViewModel @Inject constructor(
     }
 
     fun onOutcomeHandled() = _state.update { it.copy(outcome = null) }
+
+    private companion object {
+        const val KEY_EMAIL = "email"
+    }
 }

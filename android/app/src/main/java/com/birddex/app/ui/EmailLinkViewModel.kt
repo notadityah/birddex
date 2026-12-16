@@ -30,15 +30,19 @@ class EmailLinkViewModel @Inject constructor(
 
     /** Kept as the URL so it survives the process being killed before it's opened. */
     val pending: StateFlow<EmailLink?> = savedState.getStateFlow<String?>(KEY, null)
-        .map { EmailLink.parse(it, siteHost) }
-        .stateIn(viewModelScope, SharingStarted.Eagerly, EmailLink.parse(savedState.get<String>(KEY), siteHost))
+        .map { EmailLink.parse(it, siteHost, sitePort) }
+        .stateIn(
+            viewModelScope,
+            SharingStarted.Eagerly,
+            EmailLink.parse(savedState.get<String>(KEY), siteHost, sitePort),
+        )
 
     private val _signingOut = MutableStateFlow(false)
     val signingOut: StateFlow<Boolean> = _signingOut.asStateFlow()
 
     /** The URL the app was opened with; anything that isn't a BirdDex email link is ignored. */
     fun open(url: String?) {
-        if (EmailLink.parse(url, siteHost) != null) savedState[KEY] = url
+        if (EmailLink.parse(url, siteHost, sitePort) != null) savedState[KEY] = url
     }
 
     /** The sign-in flow opened it, or the user dropped it. */
@@ -59,6 +63,8 @@ class EmailLinkViewModel @Inject constructor(
 
     private companion object {
         const val KEY = "email_link"
-        val siteHost: String = URI(BuildConfig.BASE_URL).host
+        val baseUri: URI = URI(BuildConfig.BASE_URL)
+        val siteHost: String = baseUri.host
+        val sitePort: Int = baseUri.port
     }
 }

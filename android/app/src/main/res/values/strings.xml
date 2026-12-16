@@ -152,9 +152,36 @@
 
     <!-- Common -->
     <string name="back">Back</string>
+    <string name="done">Done</string>
     <string name="retry">Retry</string>
     <string name="show_password">Show password</string>
     <string name="hide_password">Hide password</string>
+
+    <!-- Accessibility labels -->
+    <string name="a11y_google_sign_in">Continue with Google</string>
+    <string name="a11y_show_confirm_password">Show confirm password</string>
+    <string name="a11y_hide_confirm_password">Hide confirm password</string>
+    <string name="a11y_loading_birds">Loading birds</string>
+    <string name="a11y_importing_photo">Importing photo</string>
+    <string name="a11y_verifying_email">Verifying email</string>
+    <string name="a11y_loading_account">Loading account</string>
+    <string name="a11y_loading_gallery">Loading gallery</string>
+    <plurals name="time_ago_days_a11y">
+        <item quantity="one">%d day ago</item>
+        <item quantity="other">%d days ago</item>
+    </plurals>
+    <plurals name="time_ago_weeks_a11y">
+        <item quantity="one">%d week ago</item>
+        <item quantity="other">%d weeks ago</item>
+    </plurals>
+    <plurals name="time_ago_months_a11y">
+        <item quantity="one">%d month ago</item>
+        <item quantity="other">%d months ago</item>
+    </plurals>
+    <plurals name="time_ago_years_a11y">
+        <item quantity="one">%d year ago</item>
+        <item quantity="other">%d years ago</item>
+    </plurals>
 
     <!-- Account tab (copy matches AccountPage.vue) -->
     <string name="account_offline">Couldn\'t reach BirdDex. Check your connection and try again.</string>

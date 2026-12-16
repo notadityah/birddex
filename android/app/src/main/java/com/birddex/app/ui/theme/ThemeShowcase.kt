@@ -1,6 +1,5 @@
 package com.birddex.app.ui.theme
 
-import android.content.res.Configuration
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -30,12 +29,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.tooling.preview.Preview
+import androidx.compose.ui.tooling.preview.PreviewFontScale
+import androidx.compose.ui.tooling.preview.PreviewLightDark
 import androidx.compose.ui.unit.dp
 
-/** Sample of the theme's colors, type and components, for the light/dark previews below. */
+/** Sample of the theme's colors, type and components, for the light/dark/font-scale previews below. */
 @Composable
-fun ThemeShowcase(modifier: Modifier = Modifier) {
+private fun ThemeShowcase(modifier: Modifier = Modifier) {
     val colors = MaterialTheme.colorScheme
     Column(
         modifier = modifier
@@ -123,14 +123,9 @@ private fun Swatch(name: String, fill: Color, onFill: Color) {
     }
 }
 
-@Preview(name = "Light", showBackground = true)
+@PreviewLightDark
+@PreviewFontScale
 @Composable
-private fun ThemeShowcaseLightPreview() {
-    BirdDexTheme(darkTheme = false) { Surface { ThemeShowcase() } }
-}
-
-@Preview(name = "Dark", showBackground = true, uiMode = Configuration.UI_MODE_NIGHT_YES)
-@Composable
-private fun ThemeShowcaseDarkPreview() {
-    BirdDexTheme(darkTheme = true) { Surface { ThemeShowcase() } }
+private fun ThemeShowcasePreview() {
+    BirdDexTheme { Surface { ThemeShowcase() } }
 }

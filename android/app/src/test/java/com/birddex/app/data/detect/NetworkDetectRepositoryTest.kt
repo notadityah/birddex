@@ -71,7 +71,7 @@ class NetworkDetectRepositoryTest {
         assertEquals(listOf("house_sparrow", "spotted_turtle_dove", "removed_bird"), detection.predictions.map { it.label })
         assertEquals(listOf(91.37, 4.2, 0.5), detection.predictions.map { it.confidence })
         assertEquals("House Sparrow", detection.bestMatch!!.name)
-        assertEquals("Passer domesticus", detection.bestMatch!!.scientificName)
+        assertEquals("Passer domesticus", detection.bestMatch.scientificName)
         assertEquals(setOf("house_sparrow", "spotted_turtle_dove"), detection.birds.keys)
         // A bird row without stats still reads.
         with(detection.birds.getValue("spotted_turtle_dove")) {
