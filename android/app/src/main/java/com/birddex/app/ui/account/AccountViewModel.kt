@@ -15,6 +15,7 @@ import com.birddex.app.data.network.ApiResult
 import com.birddex.app.data.sightings.SightingRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -45,7 +46,7 @@ enum class FeedbackError { EmptyMessage, Network, Failed }
 /** The open "Send Feedback" sheet. */
 data class FeedbackUiState(val sending: Boolean = false, val error: FeedbackError? = null, val sent: Boolean = false)
 
-/** One-off results, shown as toasts. */
+/** One-off results, shown as snackbars. */
 enum class AccountMessage { SettingFailed, ResetDone, ResetFailed }
 
 /**
@@ -89,10 +90,15 @@ class AccountViewModel @Inject constructor(
                 shared = mine.count { it.isPublic },
                 sightings = mine.size,
             )
-        }.stateIn(viewModelScope, SharingStarted.Eagerly, AccountStats())
+        }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), AccountStats())
 
     private val _messages = Channel<AccountMessage>(Channel.BUFFERED)
     val messages: Flow<AccountMessage> = _messages.receiveAsFlow()
+
+    private var refreshJob: Job? = null
+    private var settingsVersion = 0L
+    private var feedbackJob: Job? = null
+    private var feedbackSessionId = 0L
 
     init {
         // The session gate already checks at launch; this covers opening the tab while that
@@ -102,7 +108,8 @@ class AccountViewModel @Inject constructor(
     }
 
     fun refresh() {
-        viewModelScope.launch {
+        if (refreshJob?.isActive == true) return
+        refreshJob = viewModelScope.launch {
             _offline.value = false
             val result = auth.refreshSession()
             _offline.value = result is AuthResult.Failure && result.error == AuthError.Network
@@ -112,13 +119,19 @@ class AccountViewModel @Inject constructor(
 
     fun loadSettings() {
         if (_anonymity.value.loading) return
+        val versionAtStart = settingsVersion
         _anonymity.update { it.copy(loading = true, loadFailed = false) }
         viewModelScope.launch {
             val result = account.getSettings()
-            _anonymity.update {
-                when (result) {
-                    is ApiResult.Success -> it.copy(anonymous = result.value.galleryAnonymous, loading = false)
-                    is ApiResult.Failure -> it.copy(loading = false, loadFailed = true)
+            _anonymity.update { current ->
+                // A toggle started or finished while we were loading: don't overwrite its value.
+                if (settingsVersion != versionAtStart) {
+                    current.copy(loading = false)
+                } else {
+                    when (result) {
+                        is ApiResult.Success -> current.copy(anonymous = result.value.galleryAnonymous, loading = false)
+                        is ApiResult.Failure -> current.copy(loading = false, loadFailed = true)
+                    }
                 }
             }
         }
@@ -129,16 +142,19 @@ class AccountViewModel @Inject constructor(
         val current = _anonymity.value
         val anonymous = current.anonymous ?: return
         if (current.saving) return
+        settingsVersion++
         _anonymity.update { it.copy(saving = true) }
         viewModelScope.launch {
-            val result = account.setGalleryAnonymous(!anonymous)
-            _anonymity.update {
-                when (result) {
-                    is ApiResult.Success -> it.copy(anonymous = result.value.galleryAnonymous, saving = false)
-                    is ApiResult.Failure -> it.copy(saving = false)
+            var failed = false
+            try {
+                when (val result = account.setGalleryAnonymous(!anonymous)) {
+                    is ApiResult.Success -> _anonymity.update { it.copy(anonymous = result.value.galleryAnonymous) }
+                    is ApiResult.Failure -> failed = true
                 }
+            } finally {
+                _anonymity.update { it.copy(saving = false) }
             }
-            if (result is ApiResult.Failure) _messages.send(AccountMessage.SettingFailed)
+            if (failed) _messages.send(AccountMessage.SettingFailed)
         }
     }
 
@@ -147,32 +163,45 @@ class AccountViewModel @Inject constructor(
         if (_resetting.value) return
         _resetting.value = true
         viewModelScope.launch {
-            val result = sightings.deleteAll()
-            _resetting.value = false
+            val result = try {
+                sightings.deleteAll()
+            } finally {
+                _resetting.value = false
+            }
             _messages.send(if (result is ApiResult.Success) AccountMessage.ResetDone else AccountMessage.ResetFailed)
         }
     }
 
     fun openFeedback() {
+        feedbackSessionId++
         _feedback.value = FeedbackUiState()
     }
 
     /** Cancel, swiping the sheet away, or two seconds after it was sent. A send keeps going. */
     fun closeFeedback() {
+        feedbackSessionId++
         _feedback.value = null
+    }
+
+    fun clearFeedbackError() {
+        _feedback.update { current ->
+            if (current?.error == FeedbackError.EmptyMessage) current.copy(error = null) else current
+        }
     }
 
     fun sendFeedback(category: FeedbackCategory, message: String) {
         val current = _feedback.value ?: return
-        if (current.sending || current.sent) return
+        if (current.sending || current.sent || feedbackJob?.isActive == true) return
         val text = message.trim()
         if (text.isEmpty()) {
             _feedback.value = current.copy(error = FeedbackError.EmptyMessage)
             return
         }
+        val session = feedbackSessionId
         _feedback.value = FeedbackUiState(sending = true)
-        viewModelScope.launch {
+        feedbackJob = viewModelScope.launch {
             val result = feedbackRepository.send(category, text, FeedbackRepository.appPage("/account"), photoJpeg = null)
+            if (session != feedbackSessionId) return@launch
             _feedback.update { open ->
                 open ?: return@update null // closed meanwhile
                 when (result) {
@@ -187,10 +216,13 @@ class AccountViewModel @Inject constructor(
 
     fun signOut() {
         if (_signingOut.value) return
+        _signingOut.value = true
         viewModelScope.launch {
-            _signingOut.value = true
-            auth.signOut()
-            _signingOut.value = false
+            try {
+                auth.signOut()
+            } finally {
+                _signingOut.value = false
+            }
         }
     }
 }

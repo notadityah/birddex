@@ -1,6 +1,7 @@
 package com.birddex.app.ui.auth
 
 import androidx.annotation.StringRes
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.birddex.app.data.auth.AuthError
@@ -33,13 +34,27 @@ data class RegisterUiState(
 @HiltViewModel
 class RegisterViewModel @Inject constructor(
     private val auth: AuthRepository,
+    private val savedStateHandle: SavedStateHandle,
 ) : ViewModel() {
 
-    private val _state = MutableStateFlow(RegisterUiState())
+    private val _state = MutableStateFlow(
+        RegisterUiState(
+            name = savedStateHandle.get<String>(KEY_NAME).orEmpty(),
+            email = savedStateHandle.get<String>(KEY_EMAIL).orEmpty(),
+        ),
+    )
     val state: StateFlow<RegisterUiState> = _state.asStateFlow()
 
-    fun onNameChange(value: String) = _state.update { it.copy(name = value, nameError = null, error = null) }
-    fun onEmailChange(value: String) = _state.update { it.copy(email = value, emailError = null, error = null) }
+    fun onNameChange(value: String) {
+        savedStateHandle[KEY_NAME] = value
+        _state.update { it.copy(name = value, nameError = null, error = null) }
+    }
+
+    fun onEmailChange(value: String) {
+        savedStateHandle[KEY_EMAIL] = value
+        _state.update { it.copy(email = value, emailError = null, error = null) }
+    }
+
     fun onPasswordChange(value: String) = _state.update { it.copy(password = value, passwordError = null, error = null) }
     fun onConfirmPasswordChange(value: String) =
         _state.update { it.copy(confirmPassword = value, confirmPasswordError = null, error = null) }
@@ -75,4 +90,9 @@ class RegisterViewModel @Inject constructor(
     }
 
     fun onRegisteredHandled() = _state.update { it.copy(registeredEmail = null) }
+
+    private companion object {
+        const val KEY_NAME = "name"
+        const val KEY_EMAIL = "email"
+    }
 }

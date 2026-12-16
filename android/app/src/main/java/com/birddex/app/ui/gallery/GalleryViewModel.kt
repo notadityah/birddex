@@ -48,13 +48,17 @@ class GalleryViewModel @Inject constructor(
 
     /** Every species for the filter menu, by name as the API sorts them. */
     val birdOptions: StateFlow<List<Bird>> =
-        birds.observeBirds().stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+        birds.observeBirds().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
-    /** The sighting shown full-screen, or null. */
+    /** The sighting shown full-screen, or null. Initial value is decoded synchronously to avoid a restore flash. */
     val openSighting: StateFlow<GallerySighting?> =
         savedState.getStateFlow<String?>(KEY_OPEN, null)
-            .map { saved -> saved?.let { runCatching { json.decodeFromString<GallerySighting>(it) }.getOrNull() } }
-            .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+            .map(::decodeSighting)
+            .stateIn(
+                viewModelScope,
+                SharingStarted.WhileSubscribed(5_000),
+                decodeSighting(savedState.get<String>(KEY_OPEN)),
+            )
 
     init {
         // The menu needs the birds even if the Dex hasn't loaded them yet (the website loads
@@ -76,6 +80,9 @@ class GalleryViewModel @Inject constructor(
         // Not remove(): that detaches the key's StateFlow, which would keep the old sighting.
         savedState[KEY_OPEN] = null
     }
+
+    private fun decodeSighting(saved: String?): GallerySighting? =
+        saved?.let { runCatching { json.decodeFromString<GallerySighting>(it) }.getOrNull() }
 
     private companion object {
         const val KEY_FILTER = "gallery_bird_id"

@@ -23,10 +23,13 @@ import kotlinx.serialization.Serializable
 /** A tapped password-reset link (EmailLink.ResetPassword): "Set new password". */
 @Serializable data class ResetPasswordRoute(val token: String)
 
-/** Opens sign-in, replacing any sign-in screen already on the stack. */
+/** Opens sign-in, clearing any prior sign-in screens from the stack. */
 fun NavController.openLogin(email: String? = null) =
-    navigate(LoginRoute(email)) { popUpTo<LoginRoute> { inclusive = true } }
+    navigate(LoginRoute(email)) {
+        popUpTo(graph.startDestinationId) { inclusive = true }
+        launchSingleTop = true
+    }
 
-/** Opens register, replacing any register screen already on the stack. */
+/** Opens register without stacking duplicates. */
 fun NavController.openRegister() =
-    navigate(RegisterRoute) { popUpTo<RegisterRoute> { inclusive = true } }
+    navigate(RegisterRoute) { launchSingleTop = true }

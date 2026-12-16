@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
@@ -25,15 +26,20 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalAccessibilityManager
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
@@ -48,6 +54,7 @@ import com.birddex.app.data.feedback.FeedbackRepository
 import com.birddex.app.data.network.ApiError
 import java.io.File
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 /** Longest note the website's form allows. */
 const val REPORT_NOTE_MAX = 1000
@@ -90,23 +97,66 @@ fun ReportMatchSheet(
     onDismiss: () -> Unit,
 ) {
     var note by rememberSaveable { mutableStateOf("") }
-    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val scope = rememberCoroutineScope()
+    val accessibilityManager = LocalAccessibilityManager.current
+    val currentOnDismiss by rememberUpdatedState(onDismiss)
+    var dismissing by remember { mutableStateOf(false) }
+
+    fun dismissWithAnimation() {
+        if (dismissing) return
+        dismissing = true
+        scope.launch {
+            try {
+                sheetState.hide()
+            } finally {
+                dismissing = false
+            }
+            if (!sheetState.isVisible) {
+                currentOnDismiss()
+            }
+        }
+    }
+
+    ModalBottomSheet(onDismissRequest = { currentOnDismiss() }, sheetState = sheetState) {
         val sent = report.sent
         if (sent != null) {
-            LaunchedEffect(Unit) {
-                delay(2000)
-                onDismiss()
+            LaunchedEffect(sent) {
+                val baseTimeoutMs = if (sent.photoUploaded) 2_000L else 4_000L
+                val timeoutMs = accessibilityManager?.calculateRecommendedTimeoutMillis(
+                    originalTimeoutMillis = baseTimeoutMs,
+                    containsIcons = true,
+                    containsText = true,
+                    containsControls = true,
+                ) ?: baseTimeoutMs
+                delay(timeoutMs)
+                if (!dismissing) {
+                    dismissing = true
+                    try {
+                        sheetState.hide()
+                    } finally {
+                        dismissing = false
+                    }
+                    if (!sheetState.isVisible) {
+                        currentOnDismiss()
+                    }
+                }
             }
-            ReportSent(photoUploaded = sent.photoUploaded)
+            ReportSent(photoUploaded = sent.photoUploaded, onDone = ::dismissWithAnimation)
             return@ModalBottomSheet
         }
         Column(
             modifier = Modifier
+                .imePadding()
                 .verticalScroll(rememberScrollState())
                 .padding(start = 24.dp, end = 24.dp, bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Text(stringResource(R.string.report_title), style = MaterialTheme.typography.titleLarge)
+            Text(
+                stringResource(R.string.report_title),
+                style = MaterialTheme.typography.titleLarge,
+                modifier = Modifier.semantics { heading() },
+            )
             Text(
                 stringResource(R.string.report_subtitle),
                 style = MaterialTheme.typography.bodyMedium,
@@ -167,7 +217,7 @@ fun ReportMatchSheet(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.End),
             ) {
-                TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) }
+                TextButton(onClick = ::dismissWithAnimation) { Text(stringResource(R.string.cancel)) }
                 Button(onClick = { onSend(note) }, enabled = !report.sending) {
                     Text(stringResource(if (report.sending) R.string.report_sending else R.string.report_submit))
                 }
@@ -177,11 +227,11 @@ fun ReportMatchSheet(
 }
 
 @Composable
-private fun ReportSent(photoUploaded: Boolean) {
+private fun ReportSent(photoUploaded: Boolean, onDone: () -> Unit) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(start = 24.dp, end = 24.dp, bottom = 40.dp, top = 8.dp)
+            .padding(start = 24.dp, end = 24.dp, bottom = 32.dp, top = 8.dp)
             .semantics { liveRegion = LiveRegionMode.Polite },
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -192,11 +242,16 @@ private fun ReportSent(photoUploaded: Boolean) {
             tint = MaterialTheme.colorScheme.primary,
             modifier = Modifier.size(48.dp),
         )
-        Text(stringResource(R.string.report_sent_title), style = MaterialTheme.typography.titleMedium)
+        Text(
+            stringResource(R.string.report_sent_title),
+            style = MaterialTheme.typography.titleMedium,
+            modifier = Modifier.semantics { heading() },
+        )
         Text(
             stringResource(R.string.report_sent_body),
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center,
         )
         if (!photoUploaded) {
             Text(
@@ -205,6 +260,12 @@ private fun ReportSent(photoUploaded: Boolean) {
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center,
             )
+        }
+        Button(
+            onClick = onDone,
+            modifier = Modifier.padding(top = 8.dp),
+        ) {
+            Text(stringResource(R.string.done))
         }
     }
 }

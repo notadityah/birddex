@@ -51,9 +51,11 @@ class FakeAuthRepository : AuthRepository {
         return signInResult.also { if (it is AuthResult.Success) state.value = SessionState.SignedIn(it.value) }
     }
 
+    var onSignInWithGoogle: (suspend (String) -> AuthResult<AuthUser>)? = null
     override suspend fun signInWithGoogle(idToken: String): AuthResult<AuthUser> {
         googleCalls += idToken
-        return googleResult.also { if (it is AuthResult.Success) state.value = SessionState.SignedIn(it.value) }
+        val result = onSignInWithGoogle?.invoke(idToken) ?: googleResult
+        return result.also { if (it is AuthResult.Success) state.value = SessionState.SignedIn(it.value) }
     }
 
     override suspend fun signUp(name: String, email: String, password: String): AuthResult<Unit> {
@@ -72,10 +74,11 @@ class FakeAuthRepository : AuthRepository {
     }
 
     var verifyEmailResult: AuthResult<Unit> = AuthResult.Success(Unit)
+    var onVerifyEmail: (suspend (String) -> AuthResult<Unit>)? = null
     val verifyEmailCalls = mutableListOf<String>()
     override suspend fun verifyEmail(token: String): AuthResult<Unit> {
         verifyEmailCalls += token
-        return verifyEmailResult
+        return onVerifyEmail?.invoke(token) ?: verifyEmailResult
     }
 
     var resetPasswordResult: AuthResult<Unit> = AuthResult.Success(Unit)

@@ -9,6 +9,7 @@ import com.birddex.app.data.auth.AuthResult
 import com.birddex.app.data.auth.EmailLink
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -37,15 +38,17 @@ class VerifyLinkViewModel @Inject constructor(
     private val _state = MutableStateFlow(VerifyLinkUiState())
     val state: StateFlow<VerifyLinkUiState> = _state.asStateFlow()
 
+    private var verifyJob: Job? = null
+
     init {
         verify()
     }
 
     /** Also "Try again". Verifying twice is harmless (already verified counts as success). */
     fun verify() {
-        if (_state.value.verified) return
+        if (_state.value.verified || verifyJob?.isActive == true) return
         _state.value = VerifyLinkUiState(verifying = true)
-        viewModelScope.launch {
+        verifyJob = viewModelScope.launch {
             _state.value = when (val result = auth.verifyEmail(link.token)) {
                 is AuthResult.Success -> VerifyLinkUiState(verifying = false, verified = true)
                 is AuthResult.Failure -> VerifyLinkUiState(verifying = false, error = result.error)

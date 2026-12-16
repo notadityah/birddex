@@ -21,6 +21,9 @@ import com.birddex.app.ui.dex.completionPercent
 import dagger.hilt.android.lifecycle.HiltViewModel
 import java.io.File
 import javax.inject.Inject
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -30,6 +33,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /** Why a photo couldn't be used; shown under the Take / Choose buttons. */
 enum class PhotoInputError { NotAnImage, TooLarge, ImportFailed, NoCameraApp, CameraFailed, Unreadable }
@@ -93,7 +97,7 @@ data class DexProgress(val foundBirdIds: Set<Int> = emptySet(), val total: Int =
  * means asking again.
  */
 @HiltViewModel
-class DetectViewModel @Inject constructor(
+class DetectViewModel internal constructor(
     private val store: DetectPhotoStore,
     private val preparer: PhotoPreparer,
     private val detector: DetectRepository,
@@ -101,71 +105,152 @@ class DetectViewModel @Inject constructor(
     birds: BirdRepository,
     private val feedback: FeedbackRepository,
     private val savedState: SavedStateHandle,
+    private val ioDispatcher: CoroutineDispatcher,
 ) : ViewModel() {
 
-    private val _state = MutableStateFlow(DetectUiState(photo = savedFile(KEY_PHOTO)))
+    @Inject
+    constructor(
+        store: DetectPhotoStore,
+        preparer: PhotoPreparer,
+        detector: DetectRepository,
+        sightings: SightingRepository,
+        birds: BirdRepository,
+        feedback: FeedbackRepository,
+        savedState: SavedStateHandle,
+    ) : this(store, preparer, detector, sightings, birds, feedback, savedState, Dispatchers.IO)
+
+    private val _state = MutableStateFlow(DetectUiState())
     val state: StateFlow<DetectUiState> = _state.asStateFlow()
 
+    private val startupCleanupJob: Job
     private var prepareJob: Job? = null
     private var detectJob: Job? = null
+    private var reportJob: Job? = null
+    private var reportSessionId = 0L
+    private var preparingCamera = false
 
     /** From the saved birds and sightings, so it updates as soon as a save refreshes them. */
     val dex: StateFlow<DexProgress> =
         combine(birds.observeBirds(), sightings.observeSightings()) { allBirds, mine ->
             val ids = allBirds.mapTo(HashSet()) { it.id }
             DexProgress(foundBirdIds = mine.mapTo(HashSet()) { it.birdId }.filterTo(HashSet()) { it in ids }, total = allBirds.size)
-        }.stateIn(viewModelScope, SharingStarted.Eagerly, DexProgress())
+        }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), DexProgress())
 
     init {
-        // Drop leftovers from earlier visits, but keep a camera photo that is still on its way.
-        store.deleteAllExcept(setOfNotNull(_state.value.photo, savedFile(KEY_PENDING_CAMERA)))
-        _state.value.photo?.let(::prepare)
+        startupCleanupJob = viewModelScope.launch {
+            val restoredPhoto = savedFile(KEY_PHOTO)
+            val pendingCamera = savedFile(KEY_PENDING_CAMERA)
+            val keep = buildSet {
+                restoredPhoto?.let(::add)
+                pendingCamera?.let(::add)
+                _state.value.photo?.let(::add)
+                savedState.get<String>(KEY_PENDING_CAMERA)?.let(::File)?.let(::add)
+            }
+            // Drop leftovers from earlier visits, but keep a camera photo that is still on its way.
+            store.deleteAllExceptIo(keep)
+            if (
+                restoredPhoto != null &&
+                _state.value.photo == null &&
+                !_state.value.importing &&
+                _state.value.saved == null &&
+                savedState.get<String>(KEY_PHOTO) == restoredPhoto.path
+            ) {
+                _state.update { it.copy(photo = restoredPhoto) }
+                prepare(restoredPhoto)
+            }
+        }
     }
 
     /** Before launching the camera: the content:// Uri it should write to, or null on failure. */
-    fun prepareCamera(): String? {
-        _state.update { it.copy(inputError = null) }
-        val target = runCatching { store.newCameraTarget() }.getOrNull()
-        if (target == null) {
-            _state.update { it.copy(inputError = PhotoInputError.CameraFailed) }
-            return null
+    suspend fun prepareCamera(): String? {
+        if (_state.value.saving || preparingCamera) return null
+        preparingCamera = true
+        try {
+            startupCleanupJob.join()
+            if (_state.value.saving) return null
+            _state.update { it.copy(inputError = null) }
+            // Delete any abandoned camera target from an earlier attempt that never delivered a result.
+            savedState.remove<String>(KEY_PENDING_CAMERA)?.let { priorPath ->
+                store.deleteIo(File(priorPath))
+            }
+            val target = try {
+                store.newCameraTargetIo()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                null
+            }
+            if (target == null) {
+                _state.update { it.copy(inputError = PhotoInputError.CameraFailed) }
+                return null
+            }
+            if (_state.value.saving) {
+                store.deleteIo(target.file)
+                return null
+            }
+            savedState[KEY_PENDING_CAMERA] = target.file.path
+            return target.uri
+        } finally {
+            preparingCamera = false
         }
-        savedState[KEY_PENDING_CAMERA] = target.file.path
-        return target.uri
     }
 
     /** The system camera has closed; [saved] is its result (false when the user backed out). */
     fun onCameraResult(saved: Boolean) {
-        val file = savedFile(KEY_PENDING_CAMERA) ?: return
-        savedState.remove<String>(KEY_PENDING_CAMERA)
-        if (saved && file.length() > 0) {
-            usePhoto(file)
-        } else {
-            store.delete(file)
-            // Some camera apps report success without writing anything.
-            if (saved) _state.update { it.copy(inputError = PhotoInputError.CameraFailed) }
+        if (_state.value.saving) return
+        val path = savedState.remove<String>(KEY_PENDING_CAMERA) ?: return
+        viewModelScope.launch {
+            val file = withContext(ioDispatcher) { File(path).takeIf { it.exists() } } ?: return@launch
+            if (_state.value.saving) {
+                store.deleteIo(file)
+                return@launch
+            }
+            val nonEmpty = saved && withContext(ioDispatcher) { file.length() > 0 }
+            if (nonEmpty) {
+                usePhoto(file)
+            } else {
+                store.deleteIo(file)
+                // Some camera apps report success without writing anything.
+                if (saved) _state.update { it.copy(inputError = PhotoInputError.CameraFailed) }
+            }
         }
     }
 
     /** No app could take the picture. */
     fun onCameraUnavailable() {
-        savedFile(KEY_PENDING_CAMERA)?.let(store::delete)
-        savedState.remove<String>(KEY_PENDING_CAMERA)
+        val path = savedState.remove<String>(KEY_PENDING_CAMERA)
         _state.update { it.copy(inputError = PhotoInputError.NoCameraApp) }
+        if (path != null) {
+            viewModelScope.launch { store.deleteIo(File(path)) }
+        }
     }
 
     /** The photo picker has closed; [uri] is null when the user backed out. */
     fun onPhotoPicked(uri: String?) {
-        if (uri == null || _state.value.importing) return
+        if (uri == null || _state.value.importing || _state.value.saving) return
         _state.update { it.copy(importing = true, inputError = null) }
         viewModelScope.launch {
-            val error = when (val result = store.importPicked(uri)) {
-                is ImportResult.Success -> null.also { usePhoto(result.file) }
+            startupCleanupJob.join()
+            if (_state.value.saving) {
+                _state.update { it.copy(importing = false) }
+                return@launch
+            }
+            val result = store.importPicked(uri)
+            _state.update { it.copy(importing = false) }
+            if (_state.value.saving) {
+                if (result is ImportResult.Success) store.deleteIo(result.file)
+                return@launch
+            }
+            val error = when (result) {
+                is ImportResult.Success -> {
+                    usePhoto(result.file)
+                    null
+                }
                 ImportResult.NotAnImage -> PhotoInputError.NotAnImage
                 ImportResult.TooLarge -> PhotoInputError.TooLarge
                 ImportResult.Failed -> PhotoInputError.ImportFailed
             }
-            _state.update { it.copy(importing = false, inputError = error) }
+            if (error != null) _state.update { it.copy(inputError = error) }
         }
     }
 
@@ -214,8 +299,9 @@ class DetectViewModel @Inject constructor(
         viewModelScope.launch {
             when (val result = sightings.create(bird.id, notes.trim().ifEmpty { null }, shareToGallery, jpeg)) {
                 is ApiResult.Success -> {
-                    current.photo?.let(store::delete)
+                    current.photo?.let { store.deleteIo(it) }
                     savedState.remove<String>(KEY_PHOTO)
+                    reportSessionId++
                     _state.value = DetectUiState(saved = bird)
                 }
                 is ApiResult.Failure -> _state.update { it.copy(saving = false, saveError = result.error) }
@@ -226,11 +312,13 @@ class DetectViewModel @Inject constructor(
     /** "Wrong match? Report this bird", under the results. */
     fun openReport() {
         if (_state.value.detection == null) return
+        reportSessionId++
         _state.update { it.copy(report = ReportUiState()) }
     }
 
     /** Cancel, swiping the sheet away, or two seconds after it was sent. A send keeps going. */
     fun closeReport() {
+        reportSessionId++
         _state.update { it.copy(report = null) }
     }
 
@@ -242,16 +330,18 @@ class DetectViewModel @Inject constructor(
         val current = _state.value
         val report = current.report ?: return
         val detection = current.detection ?: return
-        if (report.sending || report.sent != null) return
+        if (report.sending || report.sent != null || reportJob?.isActive == true) return
+        val session = reportSessionId
         val message = detectionReportMessage(detectionReportDetails(current.selectedBird, detection.predictions), note)
         _state.update { it.copy(report = ReportUiState(sending = true)) }
-        viewModelScope.launch {
+        reportJob = viewModelScope.launch {
             val result = feedback.send(
                 FeedbackCategory.Detection,
                 message,
                 FeedbackRepository.appPage("/detect"),
                 current.prepared?.uploadJpeg,
             )
+            if (session != reportSessionId) return@launch
             _state.update { state ->
                 val open = state.report ?: return@update state // closed meanwhile
                 state.copy(
@@ -266,6 +356,7 @@ class DetectViewModel @Inject constructor(
 
     /** "Detect another", from the "Sighting saved!" screen. */
     fun detectAnother() {
+        reportSessionId++
         _state.update { DetectUiState(importing = it.importing) }
     }
 
@@ -274,14 +365,19 @@ class DetectViewModel @Inject constructor(
         if (_state.value.saving) return // half a save would leave a sighting without its photo
         prepareJob?.cancel()
         detectJob?.cancel()
-        _state.value.photo?.let(store::delete)
+        reportSessionId++
+        val oldPhoto = _state.value.photo
         savedState.remove<String>(KEY_PHOTO)
         _state.update { DetectUiState(importing = it.importing) }
+        if (oldPhoto != null) {
+            viewModelScope.launch { store.deleteIo(oldPhoto) }
+        }
     }
 
     private fun usePhoto(file: File) {
         detectJob?.cancel() // its answer would be for the old photo
-        _state.value.photo?.takeIf { it != file }?.let(store::delete)
+        reportSessionId++
+        val oldPhoto = _state.value.photo?.takeIf { it != file }
         savedState[KEY_PHOTO] = file.path
         _state.update {
             it.copy(
@@ -295,6 +391,9 @@ class DetectViewModel @Inject constructor(
                 saved = null,
                 report = null,
             )
+        }
+        if (oldPhoto != null) {
+            viewModelScope.launch { store.deleteIo(oldPhoto) }
         }
         prepare(file)
     }
@@ -310,7 +409,7 @@ class DetectViewModel @Inject constructor(
                 _state.update { it.copy(preparing = false, prepared = prepared) }
             } else {
                 // Not a photo this phone can decode (website: "Failed to process image").
-                store.delete(file)
+                store.deleteIo(file)
                 savedState.remove<String>(KEY_PHOTO)
                 _state.update {
                     it.copy(photo = null, preparing = false, inputError = PhotoInputError.Unreadable)
@@ -320,8 +419,10 @@ class DetectViewModel @Inject constructor(
     }
 
     /** A saved path, if its file still exists (the system may clear the cache at any time). */
-    private fun savedFile(key: String): File? =
-        savedState.get<String>(key)?.let(::File)?.takeIf { it.exists() }
+    private suspend fun savedFile(key: String): File? {
+        val path = savedState.get<String>(key) ?: return null
+        return withContext(ioDispatcher) { File(path).takeIf { it.exists() } }
+    }
 
     private companion object {
         const val KEY_PHOTO = "detect_photo"

@@ -14,11 +14,13 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.unit.dp
 import com.birddex.app.R
 import com.birddex.app.data.birds.Bird
-import com.birddex.app.ui.components.RarityBadge
+import com.birddex.app.ui.theme.BirdDexTheme
 
 /**
  * Pokédex stats for one bird, laid out like the website's BirdStatsCard.vue: header band
@@ -33,7 +35,11 @@ fun BirdStatsCard(bird: Bird, modifier: Modifier = Modifier, showName: Boolean =
             // Header band
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 if (showName) {
-                    Text(bird.name, style = MaterialTheme.typography.titleLarge)
+                    Text(
+                        bird.name,
+                        style = MaterialTheme.typography.titleLarge,
+                        modifier = Modifier.semantics { heading() },
+                    )
                     Text(
                         bird.scientificName,
                         style = MaterialTheme.typography.bodyMedium,
@@ -79,7 +85,10 @@ fun BirdStatsCard(bird: Bird, modifier: Modifier = Modifier, showName: Boolean =
 
 @Composable
 private fun Stat(@StringRes label: Int, value: String, modifier: Modifier = Modifier) {
-    Column(modifier, verticalArrangement = Arrangement.spacedBy(2.dp)) {
+    Column(
+        modifier = modifier.semantics(mergeDescendants = true) {},
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
         Text(
             stringResource(label).uppercase(),
             style = MaterialTheme.typography.labelSmall,
@@ -109,8 +118,25 @@ private fun FunFact(text: String) {
         modifier = Modifier.fillMaxWidth(),
     ) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text(stringResource(R.string.stat_fun_fact).uppercase(), style = MaterialTheme.typography.labelSmall)
+            Text(
+                stringResource(R.string.stat_fun_fact).uppercase(),
+                style = MaterialTheme.typography.labelSmall,
+                modifier = Modifier.semantics { heading() },
+            )
             Text(text, style = MaterialTheme.typography.bodyMedium)
+        }
+    }
+}
+
+@BirdDexPreview
+@Composable
+private fun BirdStatsCardPreview() {
+    BirdDexTheme {
+        Surface {
+            BirdStatsCard(
+                bird = PreviewFixtures.rainbowLorikeet,
+                modifier = Modifier.padding(16.dp),
+            )
         }
     }
 }

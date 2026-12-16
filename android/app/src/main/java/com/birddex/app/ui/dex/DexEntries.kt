@@ -1,9 +1,11 @@
 package com.birddex.app.ui.dex
 
+import androidx.compose.runtime.Immutable
 import com.birddex.app.data.birds.Bird
 import com.birddex.app.data.sightings.Sighting
 
 /** One card in the dex grid, with everything the bird detail sheet needs. */
+@Immutable
 data class DexEntry(
     val bird: Bird,
     /** The user's sightings of this bird, newest first. */

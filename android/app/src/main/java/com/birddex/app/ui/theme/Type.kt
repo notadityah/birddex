@@ -6,6 +6,7 @@ import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontVariation
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.sp
 import com.birddex.app.R
 
@@ -32,14 +33,15 @@ val BirdDexFontFamily = FontFamily(
 private val Base = Typography()
 
 // Letter spacing 0 like the web: Material's defaults (up to 0.5sp) are tuned for Roboto
-// and make Inter look too loose.
-private fun TextStyle.brand(weight: FontWeight) =
-    copy(fontFamily = BirdDexFontFamily, fontWeight = weight, letterSpacing = 0.sp)
+// and make Inter look too loose, except displayLarge (-0.25sp) and labelSmall (0.5sp)
+// where M3 tracking keeps large headings tight and uppercase stat labels legible.
+private fun TextStyle.brand(weight: FontWeight, letterSpacing: TextUnit = 0.sp) =
+    copy(fontFamily = BirdDexFontFamily, fontWeight = weight, letterSpacing = letterSpacing)
 
 // Material 3 sizes (body 16sp / 24sp line height, same as the web's 16px / 1.5).
 // Headings are bolder to match the web's font-bold / font-semibold headings.
 val BirdDexTypography = Typography(
-    displayLarge = Base.displayLarge.brand(FontWeight.Bold),
+    displayLarge = Base.displayLarge.brand(FontWeight.Bold, letterSpacing = (-0.25).sp),
     displayMedium = Base.displayMedium.brand(FontWeight.Bold),
     displaySmall = Base.displaySmall.brand(FontWeight.Bold),
     headlineLarge = Base.headlineLarge.brand(FontWeight.Bold),
@@ -53,5 +55,5 @@ val BirdDexTypography = Typography(
     bodySmall = Base.bodySmall.brand(FontWeight.Normal),
     labelLarge = Base.labelLarge.brand(FontWeight.Medium),
     labelMedium = Base.labelMedium.brand(FontWeight.Medium),
-    labelSmall = Base.labelSmall.brand(FontWeight.Medium),
+    labelSmall = Base.labelSmall.brand(FontWeight.Medium, letterSpacing = 0.5.sp),
 )

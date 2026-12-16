@@ -8,6 +8,7 @@ import com.birddex.app.data.auth.AuthRepository
 import com.birddex.app.data.auth.AuthResult
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -37,17 +38,39 @@ class GoogleSignInViewModel @Inject constructor(
     private val _state = MutableStateFlow(GoogleSignInUiState())
     val state: StateFlow<GoogleSignInUiState> = _state.asStateFlow()
 
-    /** Call when the Google sheet is about to open. */
-    fun onStarted() = _state.update { it.copy(loading = true, error = null) }
+    private var signInJob: Job? = null
+
+    /**
+     * Call when the Google sheet is about to open. Returns false if a Google sign-in attempt
+     * is already in progress.
+     */
+    fun onStarted(): Boolean {
+        if (_state.value.loading || signInJob?.isActive == true) return false
+        _state.update { it.copy(loading = true, error = null) }
+        return true
+    }
+
+    /**
+     * Resets loading if the coroutine awaiting the Google sheet is cancelled (e.g. on rotation)
+     * before a token was handed off to the server sign-in job.
+     */
+    fun onCancelled() {
+        if (signInJob?.isActive == true) return
+        _state.update { it.copy(loading = false) }
+    }
 
     fun onIdTokenResult(result: GoogleIdTokenResult) {
+        if (signInJob?.isActive == true) return
         when (result) {
-            is GoogleIdTokenResult.Token -> viewModelScope.launch {
-                val signIn = auth.signInWithGoogle(result.idToken)
-                _state.update {
-                    when (signIn) {
-                        is AuthResult.Success -> it.copy(loading = false, signedIn = true)
-                        is AuthResult.Failure -> it.copy(loading = false, error = GoogleSignInError.Server(signIn.error))
+            is GoogleIdTokenResult.Token -> {
+                _state.update { it.copy(loading = true, error = null) }
+                signInJob = viewModelScope.launch {
+                    val signIn = auth.signInWithGoogle(result.idToken)
+                    _state.update {
+                        when (signIn) {
+                            is AuthResult.Success -> it.copy(loading = false, signedIn = true)
+                            is AuthResult.Failure -> it.copy(loading = false, error = GoogleSignInError.Server(signIn.error))
+                        }
                     }
                 }
             }
