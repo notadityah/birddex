@@ -71,21 +71,21 @@ async function getInferenceSession(): Promise<{
   return { session, classes };
 }
 
-async function requireSession(
+async function sessionUserId(
   event: APIGatewayProxyEventV2,
-): Promise<boolean> {
+): Promise<string | undefined> {
   const cookie = event.cookies?.join("; ") ?? event.headers["cookie"] ?? "";
   const authHeader = event.headers["authorization"] ?? "";
   const tokenMatch =
     cookie.match(/(?:__Secure-)?better-auth\.session_token=([^;]+)/) ??
     authHeader.match(/^Bearer (.+)$/);
-  if (!tokenMatch) return false;
+  if (!tokenMatch) return undefined;
   const token = decodeURIComponent(tokenMatch[1]).split(".")[0];
   const db = await getDb(2);
   const rows = await db`
-    SELECT id FROM session WHERE token = ${token} AND "expiresAt" > NOW() LIMIT 1
+    SELECT "userId" FROM session WHERE token = ${token} AND "expiresAt" > NOW() LIMIT 1
   `;
-  return rows.length > 0;
+  return rows[0]?.userId;
 }
 
 // Letterbox-resize to 640x640 (YOLOv8 input size), padded with gray (114,114,114) to
@@ -145,8 +145,8 @@ export async function handler(
   event: APIGatewayProxyEventV2,
 ): Promise<APIGatewayProxyResultV2> {
   try {
-    const authed = await requireSession(event);
-    if (!authed) {
+    const userId = await sessionUserId(event);
+    if (!userId) {
       return jsonResponse(401, { error: "Unauthorized" });
     }
 
@@ -163,6 +163,11 @@ export async function handler(
       return jsonResponse(400, { error: "Invalid JSON body" });
     }
 
+    if (!body || typeof body !== "object" ||
+        (body.imageBase64 !== undefined && typeof body.imageBase64 !== "string") ||
+        (body.imageKey !== undefined && typeof body.imageKey !== "string")) {
+      return jsonResponse(400, { error: "Invalid image request" });
+    }
     const { imageBase64, imageKey } = body;
     const topN = Math.min(Math.max(body.topN ?? 3, 1), MAX_TOP_N);
 
@@ -174,6 +179,26 @@ export async function handler(
     // to prevent path traversal attacks (e.g., accessing models/ or other S3 prefixes)
     if (imageKey && !/^images\/[a-zA-Z0-9_-]+\/[a-zA-Z0-9_-]+\.\w+$/.test(imageKey)) {
       return jsonResponse(400, { error: "Invalid imageKey format" });
+    }
+
+    // Count admitted attempts, including failed inference. Never run unmetered.
+    const db = await getDb(2);
+    const [quota] = await db`
+      SELECT * FROM reserve_detection(
+        ${userId}, ${Number(process.env.DETECT_PER_MINUTE)},
+        ${Number(process.env.DETECT_PER_DAY)}, ${Number(process.env.DETECT_GLOBAL_PER_DAY)}
+      )
+    `;
+    if (quota.reason) {
+      const response = jsonResponse(429, {
+        error: "Detection limit reached. Please try again later.",
+        reason: quota.reason,
+        retryAfter: quota.retry_after,
+      });
+      return {
+        ...response,
+        headers: { ...response.headers, "Retry-After": String(quota.retry_after) },
+      };
     }
 
     let imageBuffer: Buffer;
@@ -226,7 +251,6 @@ export async function handler(
     let bird: BirdRow | null = null;
     const birds: Record<string, BirdRow> = {};
     if (slugs.length > 0) {
-      const db = await getDb(2);
       const rows = await db<BirdRow[]>`
         SELECT id, name, scientific_name, slug, wingspan, length, weight,
                conservation_status, habitat, diet, call_description, fun_fact,

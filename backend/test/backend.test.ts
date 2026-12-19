@@ -18,6 +18,66 @@ describe('BackendStack', () => {
     template = buildTemplate();
   });
 
+  test('the API can only read the configured budget and shares detection limits', () => {
+    template.hasResourceProperties('AWS::Lambda::Function', {
+      FunctionName: 'birddex-api',
+      Environment: { Variables: {
+        DETECT_PER_DAY: { Ref: 'DetectPerDay' },
+        DETECT_GLOBAL_PER_DAY: { Ref: 'DetectGlobalPerDay' },
+        BUDGET_NAME: { 'Fn::If': ['BudgetEnabled', { Ref: 'MonthlyCostBudget' }, ''] },
+      } },
+    });
+    template.hasResource('AWS::IAM::Policy', {
+      Condition: 'BudgetEnabled',
+      Properties: {
+        PolicyName: 'BirdDexReadMonthlyBudget',
+        PolicyDocument: { Statement: [{
+          Effect: 'Allow', Action: 'budgets:ViewBudget',
+          Resource: { 'Fn::Join': ['', ['arn:', { Ref: 'AWS::Partition' }, ':budgets::123456789012:budget/', {Ref:'MonthlyCostBudget'}]] },
+        }] },
+      },
+    });
+  });
+
+  test('monthly budget uses the deployment address and warns on actual and forecast spend', () => {
+    template.hasParameter('MonthlyBudgetUsd', { Default: '20' });
+    template.hasParameter('BudgetEmail', { NoEcho: true });
+    template.hasResourceProperties('AWS::Budgets::Budget', {
+      Budget: {
+        TimeUnit: 'MONTHLY',
+        BudgetLimit: { Amount: { Ref: 'MonthlyBudgetUsd' }, Unit: 'USD' },
+      },
+      NotificationsWithSubscribers: [50, 75, 90, 100, 100].map((threshold, i) => ({
+        Notification: {
+          ComparisonOperator: 'GREATER_THAN',
+          NotificationType: i === 4 ? 'FORECASTED' : 'ACTUAL',
+          Threshold: threshold,
+          ThresholdType: 'PERCENTAGE',
+        },
+        Subscribers: [{ Address: { Ref: 'BudgetEmail' }, SubscriptionType: 'EMAIL' }],
+      })),
+    });
+  });
+
+  test('detection has its own throttle and configurable quotas without reserving capacity', () => {
+    template.hasResourceProperties('AWS::ApiGatewayV2::Stage', {
+      DefaultRouteSettings: { ThrottlingRateLimit: 100, ThrottlingBurstLimit: 50 },
+      RouteSettings: { 'POST /api/detect': { ThrottlingRateLimit: 5, ThrottlingBurstLimit: 5 } },
+    });
+    template.hasParameter('DetectPerMinute', { Default: '5' });
+    template.hasParameter('DetectPerDay', { Default: '30' });
+    template.hasParameter('DetectGlobalPerDay', { Default: '1000' });
+    template.hasResourceProperties('AWS::Lambda::Function', {
+      FunctionName: 'birddex-detect',
+      ReservedConcurrentExecutions: Match.absent(),
+      Environment: { Variables: {
+        DETECT_PER_MINUTE: { Ref: 'DetectPerMinute' },
+        DETECT_PER_DAY: { Ref: 'DetectPerDay' },
+        DETECT_GLOBAL_PER_DAY: { Ref: 'DetectGlobalPerDay' },
+      } },
+    });
+  });
+
   // =========================================================
   // S3
   // =========================================================

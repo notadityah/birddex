@@ -42,6 +42,97 @@ Apply the relevant statements from `backend/lambda/migrate/schema.sql`.
 
 ## 2. Backend deploy (lambdas / API / infra)
 
+### Detection cost controls
+
+Before deploying the quota-aware Lambda for the first time, run the block between
+`-- BEGIN detection quotas` and `-- END detection quotas` in
+`backend/lambda/migrate/schema.sql` on Neon in a transaction. It is safe to rerun.
+Check that `SELECT count(*) FROM detection_total` returns 1. The Lambda fails
+closed if the database cannot reserve an attempt. Roll back the Lambda first
+if necessary and leave the additive tables in place.
+
+CloudFormation parameters are set with `--parameters NAME=VALUE` on CDK deploy.
+Keep previous parameter values on updates. Set `BudgetEmail` to an address
+on first deploy to enable the optional account-wide AWS budget. Leaving it
+empty disables this stack's budget. Keep addresses out of source control.
+
+| Parameter | Default | Meaning |
+|---|---:|---|
+| MonthlyBudgetUsd | 20 | Alert on actual spend above 50%, 75%, 90%, 100% and forecast above 100% |
+| DetectPerMinute | 5 | Attempts per account per UTC clock minute |
+| DetectPerDay | 30 | Attempts per account per UTC day |
+| DetectGlobalPerDay | 1000 | Attempts across all users per UTC day |
+
+AWS alerts can lag spend and do not stop charges. The detection route has a
+5 request/s target with a burst of 5. Leave Lambda reservations off in Sydney
+while regional concurrency is 10. Only use `-c reserveDetection=true` with at
+least 105 available unreserved slots to reserve 5.
+
+Authenticated attempts count after basic validation, even if the image fetch
+or inference fails. Quota rejections consume no additional attempts and return
+HTTP 429 with `Retry-After` in seconds and JSON `reason` and `retryAfter`.
+Gateway throttles can also return 429 without that metadata. Counters roll
+over in place on the next admitted request. No cleanup job is needed.
+
+### Photo quotas and emergency controls
+
+Admins can use **Admin Dashboard → Usage & costs** to refresh daily totals
+and pause or resume either service after confirmation. AWS spend covers the
+whole account and can lag. The API role can read only this stack's budget.
+If the budget is disabled or its read fails, the dashboard still shows usage
+and controls. The CLI below also works if the dashboard is unavailable.
+
+Run these commands from `backend/` with the production AWS CLI login. The
+operator needs permission to read the API Lambda configuration and its
+application secret. The commands update Neon directly without a redeploy.
+
+```sh
+node scripts/services.cjs status
+node scripts/services.cjs pause uploads
+node scripts/services.cjs resume uploads
+node scripts/services.cjs pause detection
+node scripts/services.cjs resume detection
+```
+
+Each switch affects only the named service. Check the printed state after
+every change. Detection returns 429 with reason `paused` and a 60-second
+retry hint before reserving a quota slot. Photo creation requests with
+attachments and outstanding PUT tickets return 503 during an upload pause.
+Requests already admitted can finish. Text-only records, browsing, and
+deletions remain available. A pause does not reset daily counts.
+
+For first deployment or a database restore, run **both** marked quota
+blocks in `backend/lambda/migrate/schema.sql` in one transaction. Run
+`node scripts/backfill-photos.cjs` before rollout and again after any old
+five-minute S3 upload links expire. The script needs S3 ListBucket access
+and reads sizes of current objects linked to sightings and feedback. It
+does not download photos. Reruns skip existing keys.
+
+Both clients PUT a photo to the single-use URL in the create response.
+Treat that ticket as a credential. It expires after five minutes. The API
+accepts up to 4 MiB of binary data to allow for base64 expansion within
+Lambda's request limit. It checks the file signature against the extension.
+Failed or abandoned uploads leave the record without an attached photo.
+
+| Shared sighting and feedback limits | Allowance |
+|---|---:|
+| Tickets per user per UTC day | 50 |
+| Active photo storage per user | 500 MiB |
+| Tickets across BirdDex per UTC day | 2,000 |
+| New bytes across BirdDex per UTC day | 2 GiB |
+
+The ticket issue date determines the UTC day charged. Each ticket reserves
+4 MiB, so a new ticket needs that much headroom. Successful uploads replace
+the reservation with actual bytes. Unused reservations expire after six
+minutes including a one-minute grace period. Deleting a photo releases active
+storage after S3 confirms deletion. Daily charges remain. Noncurrent S3
+versions, unattached objects and other AWS costs are outside these quotas.
+
+### Deployment checks
+
+Review `cdk diff --no-change-set` before deploying. Keep the CloudFront viewer
+function on the static site behavior so API errors reach clients unchanged.
+
 **Preconditions:** Docker Desktop must be running (the DetectLambda is an x86_64
 container image that gets built and pushed to ECR on every deploy).
 
@@ -74,7 +165,7 @@ built locally, so the retry resumes the push. Repeat until it completes.
 
 ```bash
 cd frontend
-npm run build
+VITE_DEV_BYPASS_AUTH=false VITE_ENABLE_GOOGLE_AUTH=true VITE_API_URL=https://birddex.fun npm run build
 aws s3 sync dist/ s3://backendstack-frontendbucketefe2e19c-vdgdgv7nhjjb --delete
 aws cloudfront create-invalidation --distribution-id E2EZ5RFQJAH3C0 --paths "/*"
 ```

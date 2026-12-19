@@ -6,11 +6,10 @@
  * some routes (GET /api/birds) are public.
  *
  * Images: Sighting images are stored in S3 under `images/{userId}/{uuid}.{ext}`.
- * Clients receive presigned PUT URLs for upload and presigned GET URLs for viewing.
+ * Clients receive single-use PUT URLs for upload and presigned GET URLs for viewing.
  */
 import {
   S3Client,
-  PutObjectCommand,
   DeleteObjectCommand,
   GetObjectCommand,
 } from "@aws-sdk/client-s3";
@@ -22,6 +21,9 @@ import { handle } from "hono/aws-lambda";
 import { randomUUID } from "crypto";
 import { getDb, getPgPool } from "../lib/db.js";
 import { getSecretJson } from "../lib/secrets.js";
+import { issuePhoto, transactionQuery, uploadDenied, uploadPhoto } from "./uploads.js";
+
+import { monthlyBudget, usage } from "./usage.js";
 
 const s3 = new S3Client({});
 
@@ -39,6 +41,8 @@ async function deleteS3Object(key: string) {
         Key: key,
       }),
     );
+    const db = await getDb();
+    await db`UPDATE photo_usage SET removed = TRUE WHERE image_key = ${key}`;
   } catch (err) {
     console.error("Failed to delete S3 object:", key, err);
   }
@@ -90,6 +94,12 @@ async function requireAdmin(req: Request) {
 }
 
 const app = new Hono();
+
+app.put("/api/uploads/:token", async (c) => {
+  const token = c.req.param("token");
+  if (!UUID_RE.test(token)) return c.json({ error: "Invalid upload link" }, 400);
+  return uploadPhoto(c, s3, token);
+});
 
 // GET /api/birds — public endpoint
 app.get("/api/birds", async (c) => {
@@ -159,9 +169,8 @@ app.post("/api/sightings", async (c) => {
   }
 
   let imageKey: string | null = null;
-  let uploadUrl: string | undefined;
   if (body.imageExt !== undefined) {
-    const rawExt = body.imageExt.trim().toLowerCase();
+    const rawExt = typeof body.imageExt === "string" ? body.imageExt.trim().toLowerCase() : "";
     if (!ALLOWED_EXTS.has(rawExt)) {
       return c.json(
         { error: "Invalid image extension. Allowed: jpg, jpeg, png, webp" },
@@ -169,14 +178,6 @@ app.post("/api/sightings", async (c) => {
       );
     }
     imageKey = `images/${session.user.id}/${randomUUID()}.${rawExt}`;
-    uploadUrl = await getSignedUrl(
-      s3,
-      new PutObjectCommand({
-        Bucket: process.env.BUCKET_NAME!,
-        Key: imageKey,
-      }),
-      { expiresIn: 300 },
-    );
   }
 
   const detectedAt = body.detectedAt ? new Date(body.detectedAt) : new Date();
@@ -185,22 +186,30 @@ app.post("/api/sightings", async (c) => {
   }
 
   const isPublic = body.public === true;
+  const birdId = body.birdId;
 
   const db = await getDb();
   const id = randomUUID();
-  await db`
-    INSERT INTO sighting (id, user_id, bird_id, image_key, detected_at, notes, public)
-    VALUES (
-      ${id},
-      ${session.user.id},
-      ${body.birdId},
-      ${imageKey},
-      ${detectedAt},
-      ${body.notes ?? null},
-      ${isPublic}
-    )
-  `;
-
+  const result = await db.begin(async (transaction) => {
+    const tx = transactionQuery(transaction);
+    const slot = await issuePhoto(tx, session.user.id, imageKey, id, "sighting");
+    if (slot.reason) return slot;
+    await tx`
+      INSERT INTO sighting (id, user_id, bird_id, image_key, detected_at, notes, public)
+      VALUES (
+        ${id},
+        ${session.user.id},
+        ${birdId},
+        NULL,
+        ${detectedAt},
+        ${body.notes ?? null},
+        ${isPublic}
+      )
+    `;
+    return slot;
+  });
+  if (result.reason) return uploadDenied(c, result.reason);
+  const { uploadUrl } = result;
   return c.json({ id, imageKey, uploadUrl }, 201);
 });
 
@@ -351,7 +360,7 @@ app.delete("/api/sightings", async (c) => {
 
   const db = await getDb();
   const rows = await db`
-    SELECT image_key FROM sighting WHERE user_id = ${session.user.id}
+    DELETE FROM sighting WHERE user_id = ${session.user.id} RETURNING image_key
   `;
 
   // Delete S3 objects in parallel
@@ -361,11 +370,7 @@ app.delete("/api/sightings", async (c) => {
       .map((r) => deleteS3Object(r.image_key as string)),
   );
 
-  const result = await db`
-    DELETE FROM sighting WHERE user_id = ${session.user.id}
-  `;
-
-  return c.json({ ok: true, deleted: result.count });
+  return c.json({ ok: true, deleted: rows.count });
 });
 
 app.delete("/api/sightings/:id", async (c) => {
@@ -414,12 +419,10 @@ app.post("/api/feedback", async (c) => {
   const pageUrl = body.pageUrl?.trim()?.slice(0, 500) ?? null;
 
   // Optional attached image (e.g. the user's photo from a "wrong match" detect
-  // report). Mirrors the sighting upload flow: return a presigned PUT URL and the
-  // client uploads the blob directly to S3.
+  // report). Shares the same quota as sighting photos.
   let imageKey: string | null = null;
-  let uploadUrl: string | undefined;
   if (body.imageExt !== undefined) {
-    const rawExt = body.imageExt.trim().toLowerCase();
+    const rawExt = typeof body.imageExt === "string" ? body.imageExt.trim().toLowerCase() : "";
     if (!ALLOWED_EXTS.has(rawExt)) {
       return c.json(
         { error: "Invalid image extension. Allowed: jpg, jpeg, png, webp" },
@@ -429,29 +432,62 @@ app.post("/api/feedback", async (c) => {
     // Under images/ so it's covered by the lambda's existing S3 grants
     // (bucket.grantPut/Read/Delete on "images/*" in backend-stack.ts).
     imageKey = `images/feedback/${session.user.id}/${randomUUID()}.${rawExt}`;
-    uploadUrl = await getSignedUrl(
-      s3,
-      new PutObjectCommand({
-        Bucket: process.env.BUCKET_NAME!,
-        Key: imageKey,
-      }),
-      { expiresIn: 300 },
-    );
   }
 
   const db = await getDb();
   const id = randomUUID();
-  await db`
-    INSERT INTO feedback (id, user_id, category, message, page_url, image_key)
-    VALUES (${id}, ${session.user.id}, ${category}, ${message}, ${pageUrl}, ${imageKey})
-  `;
-
+  const result = await db.begin(async (transaction) => {
+    const tx = transactionQuery(transaction);
+    const slot = await issuePhoto(tx, session.user.id, imageKey, id, "feedback");
+    if (slot.reason) return slot;
+    await tx`
+      INSERT INTO feedback (id, user_id, category, message, page_url, image_key)
+      VALUES (${id}, ${session.user.id}, ${category}, ${message}, ${pageUrl}, NULL)
+    `;
+    return slot;
+  });
+  if (result.reason) return uploadDenied(c, result.reason);
+  const { uploadUrl } = result;
   return c.json({ id, uploadUrl }, 201);
 });
 
 // =========================================================
 // === ADMIN ENDPOINTS ===
 // =========================================================
+
+app.get("/api/usage", async (c) => {
+  const session = await getSession(c.req.raw);
+  if (!session) return c.json({ error: "Unauthorized" }, 401);
+  c.header("Cache-Control", "private, no-store");
+  return c.json(await usage(await getDb(), session.user.id));
+});
+
+app.get("/api/admin/usage", async (c) => {
+  if (!await requireAdmin(c.req.raw)) return c.json({ error: "Forbidden" }, 403);
+  c.header("Cache-Control", "private, no-store");
+  const [stats, budget] = await Promise.all([usage(await getDb(), null), monthlyBudget()]);
+  return c.json({ ...stats, budget });
+});
+
+app.post("/api/admin/services", async (c) => {
+  const session = await requireAdmin(c.req.raw);
+  if (!session || !c.req.header("Origin") ||
+      !process.env.FRONTEND_ORIGIN?.split(",").includes(c.req.header("Origin")!) ||
+      c.req.header("X-Requested-With") !== "BirdDex") {
+    return c.json({ error: "Forbidden" }, 403);
+  }
+  const body = await c.req.json().catch(() => null);
+  if ((body?.service !== "detection" && body?.service !== "uploads") ||
+      typeof body.paused !== "boolean") {
+    return c.json({ error: "Invalid service or state" }, 400);
+  }
+  const db = await getDb();
+  const column = db(body.service === "uploads" ? "uploads_paused" : "detection_paused");
+  const rows = await db`UPDATE service_controls SET ${column} = ${body.paused} WHERE singleton RETURNING singleton`;
+  if (!rows.length) return c.json({ error: "Controls unavailable" }, 503);
+  console.info("[ADMIN] Service state", session.user.id, body.service, body.paused);
+  return c.json({ ok: true });
+});
 
 // GET /api/admin/stats
 app.get("/api/admin/stats", async (c) => {

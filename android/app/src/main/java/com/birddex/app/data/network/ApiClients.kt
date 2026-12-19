@@ -89,7 +89,7 @@ object ApiClients {
         log: (String) -> Unit = { Log.d("BirdDexHttp", it) },
     ): Interceptor {
         fun logger(level: HttpLoggingInterceptor.Level) =
-            HttpLoggingInterceptor { message -> log(redactSensitiveQueryParams(message)) }.apply {
+            HttpLoggingInterceptor { message -> log(redactSensitiveQueryParams(message).replace(Regex("/api/uploads/[a-fA-F0-9-]+"), "/api/uploads/…")) }.apply {
                 this.level = level
                 redactHeader("Cookie")
                 redactHeader("Set-Cookie")
@@ -106,7 +106,7 @@ object ApiClients {
             val headersOnlyCall = !url.sameOriginAs(apiBaseUrl) ||
                 !path.startsWith("/api/") ||
                 path.startsWith("/api/auth/") ||
-                path == "/api/detect"
+                path.startsWith("/api/uploads/") || path == "/api/detect"
             (if (headersOnlyCall) headersOnly else withBodies).intercept(chain)
         }
     }

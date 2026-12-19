@@ -27,6 +27,83 @@ CREATE TABLE IF NOT EXISTS session (
   "userId" TEXT NOT NULL REFERENCES "user"(id) ON DELETE CASCADE
 );
 
+-- BEGIN detection quotas
+CREATE TABLE IF NOT EXISTS service_controls (
+  singleton BOOLEAN PRIMARY KEY CHECK (singleton),
+  detection_paused BOOLEAN NOT NULL DEFAULT FALSE,
+  uploads_paused BOOLEAN NOT NULL DEFAULT FALSE
+);
+INSERT INTO service_controls (singleton) VALUES (TRUE) ON CONFLICT DO NOTHING;
+
+-- Reuse a single row per user. Account deletion removes the user's counters
+-- but never restores the shared daily allowance.
+CREATE TABLE IF NOT EXISTS detection_usage (
+  user_id TEXT PRIMARY KEY REFERENCES "user"(id) ON DELETE CASCADE,
+  minute_start TIMESTAMPTZ NOT NULL,
+  minute_count INTEGER NOT NULL,
+  day_start TIMESTAMPTZ NOT NULL,
+  day_count INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS detection_total (
+  singleton BOOLEAN PRIMARY KEY CHECK (singleton),
+  day_start TIMESTAMPTZ NOT NULL,
+  day_count INTEGER NOT NULL
+);
+INSERT INTO detection_total VALUES (TRUE, '-infinity', 0) ON CONFLICT DO NOTHING;
+
+-- One short transaction per attempt. Lock the shared row first to serialize
+-- reservations across Lambda instances, and release it before inference.
+CREATE OR REPLACE FUNCTION reserve_detection(
+  uid TEXT, per_minute INTEGER, per_day INTEGER, global_daily INTEGER
+) RETURNS TABLE (reason TEXT, retry_after INTEGER) LANGUAGE plpgsql AS $$
+DECLARE
+  total detection_total%ROWTYPE;
+  personal detection_usage%ROWTYPE;
+  ts TIMESTAMPTZ;
+  minute_bucket TIMESTAMPTZ;
+  day_bucket TIMESTAMPTZ;
+BEGIN
+  SELECT * INTO STRICT total FROM detection_total WHERE singleton FOR UPDATE;
+  IF (SELECT detection_paused FROM service_controls WHERE singleton) IS NOT FALSE THEN
+    RETURN QUERY SELECT 'paused'::text, 60;
+    RETURN;
+  END IF;
+  ts := clock_timestamp();
+  minute_bucket := date_trunc('minute', ts, 'UTC');
+  day_bucket := date_trunc('day', ts, 'UTC');
+  IF total.day_start <> day_bucket THEN total.day_count := 0; END IF;
+
+  SELECT * INTO personal FROM detection_usage WHERE user_id = uid;
+  IF personal.minute_start IS DISTINCT FROM minute_bucket THEN personal.minute_count := 0; END IF;
+  IF personal.day_start IS DISTINCT FROM day_bucket THEN personal.day_count := 0; END IF;
+
+  IF total.day_count >= global_daily THEN
+    reason := 'global_day';
+  ELSIF personal.day_count >= per_day THEN
+    reason := 'user_day';
+  ELSIF personal.minute_count >= per_minute THEN
+    reason := 'user_minute';
+  ELSE
+    UPDATE detection_total SET day_start = day_bucket, day_count = total.day_count + 1
+      WHERE singleton;
+    INSERT INTO detection_usage VALUES
+      (uid, minute_bucket, personal.minute_count + 1, day_bucket, personal.day_count + 1)
+    ON CONFLICT (user_id) DO UPDATE SET
+      minute_start = EXCLUDED.minute_start, minute_count = EXCLUDED.minute_count,
+      day_start = EXCLUDED.day_start, day_count = EXCLUDED.day_count;
+  END IF;
+  IF reason IS NOT NULL THEN
+    retry_after := ceil(extract(epoch FROM (
+      CASE WHEN reason = 'user_minute' THEN minute_bucket + interval '1 minute'
+           ELSE day_bucket + interval '24 hours' END - ts
+    )));
+  END IF;
+  RETURN NEXT;
+END;
+$$;
+-- END detection quotas
+
 CREATE TABLE IF NOT EXISTS account (
   id TEXT PRIMARY KEY,
   "accountId" TEXT NOT NULL,
@@ -147,6 +224,62 @@ CREATE TABLE IF NOT EXISTS feedback (
 CREATE INDEX IF NOT EXISTS idx_feedback_status ON feedback(status);
 -- Optional image attached to a feedback report (e.g. a "wrong match" detect report)
 ALTER TABLE feedback ADD COLUMN IF NOT EXISTS image_key TEXT;
+
+-- BEGIN upload quotas
+-- Keep the daily totals independent of deletions. A pending ticket reserves
+-- the maximum photo size until used or expired. Imported photos have no ticket.
+CREATE TABLE IF NOT EXISTS photo_usage (
+  image_key TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  ticket UUID UNIQUE,
+  record_id TEXT,
+  kind TEXT CHECK (kind IN ('sighting', 'feedback')),
+  issued_at TIMESTAMPTZ,
+  bytes BIGINT CHECK (bytes > 0),
+  removed BOOLEAN NOT NULL DEFAULT FALSE
+);
+CREATE INDEX IF NOT EXISTS photo_usage_user_idx ON photo_usage(user_id);
+CREATE INDEX IF NOT EXISTS photo_usage_issued_idx ON photo_usage(issued_at);
+
+CREATE OR REPLACE FUNCTION reserve_photo(
+  uid TEXT, object_key TEXT, token UUID, target_id TEXT, target_kind TEXT
+) RETURNS TEXT LANGUAGE plpgsql AS $$
+DECLARE
+  paused BOOLEAN;
+  ts TIMESTAMPTZ;
+  today TIMESTAMPTZ;
+  max_photo CONSTANT INTEGER := 4194304;
+  used BIGINT;
+  attempts INTEGER;
+BEGIN
+  -- All ticket issuers take this lock. Never hold it during S3 calls.
+  SELECT uploads_paused INTO STRICT paused FROM service_controls WHERE singleton FOR UPDATE;
+  IF paused THEN RETURN 'paused'; END IF;
+  ts := clock_timestamp();
+  today := date_trunc('day', ts, 'UTC');
+  DELETE FROM photo_usage WHERE issued_at < today
+    AND (removed OR (bytes IS NULL AND issued_at < ts - interval '6 minutes'));
+
+  SELECT count(*) FILTER (WHERE issued_at >= today),
+    coalesce(sum(coalesce(bytes, max_photo)) FILTER (
+      WHERE NOT removed AND (bytes IS NOT NULL OR issued_at >= ts - interval '6 minutes')
+    ), 0)
+    INTO attempts, used FROM photo_usage WHERE user_id = uid;
+  IF attempts >= 50 THEN RETURN 'user_day'; END IF;
+  IF used + max_photo > 524288000 THEN RETURN 'storage'; END IF;
+
+  SELECT count(*), coalesce(sum(coalesce(bytes, max_photo)) FILTER (
+      WHERE bytes IS NOT NULL OR issued_at >= ts - interval '6 minutes'
+    ), 0)
+    INTO attempts, used FROM photo_usage WHERE issued_at >= today;
+  IF attempts >= 2000 OR used + max_photo > 2147483648 THEN RETURN 'global_day'; END IF;
+
+  INSERT INTO photo_usage (image_key, user_id, ticket, record_id, kind, issued_at)
+    VALUES (object_key, uid, token, target_id, target_kind, ts);
+  RETURN NULL;
+END;
+$$;
+-- END upload quotas
 
 -- Seed initial admin
 UPDATE "user" SET role = 'admin'

@@ -95,6 +95,7 @@ class DetectViewModelTest {
     }
 
     private class FakeDetectRepository : DetectRepository {
+        override suspend fun usage() = ApiResult.Failure(ApiError.Network)
         /** What each call sent, as text (the fake preparer's "JPEG" is the photo's file name). */
         val sent = mutableListOf<String>()
         var result: ApiResult<Detection> = ApiResult.Success(sparrow)

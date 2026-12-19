@@ -4,6 +4,7 @@ import com.birddex.app.data.account.AccountSettings
 import com.birddex.app.data.birds.Bird
 import com.birddex.app.data.detect.DetectRequest
 import com.birddex.app.data.detect.Detection
+import com.birddex.app.data.detect.Usage
 import com.birddex.app.data.feedback.FeedbackCreated
 import com.birddex.app.data.feedback.FeedbackRequest
 import com.birddex.app.data.gallery.GalleryPage
@@ -25,6 +26,9 @@ import retrofit2.http.Url
 
 /** BirdDex REST API (`backend/lambda/api/index.ts`). Paths are relative to BuildConfig.BASE_URL. */
 interface BirdDexApi {
+    @GET("api/usage")
+    suspend fun usage(): Usage
+
 
     /** All 36 birds with their Pokédex stats, sorted by name. Public, no sign-in needed. */
     @GET("api/birds")
@@ -35,7 +39,7 @@ interface BirdDexApi {
     suspend fun getSightings(): List<Sighting>
 
     /**
-     * Records a sighting (201). With `imageExt`, the answer carries a presigned S3 `uploadUrl`
+     * Records a sighting (201). With `imageExt`, the answer carries a single-use `uploadUrl`
      * (valid 5 minutes) for [uploadPhoto]; the row exists from now on, photo or not.
      */
     @POST("api/sightings")
@@ -48,11 +52,7 @@ interface BirdDexApi {
     @POST("api/feedback")
     suspend fun sendFeedback(@Body body: FeedbackRequest): FeedbackCreated
 
-    /**
-     * Uploads a sighting or feedback photo straight to S3 with the presigned URL from
-     * [createSighting] or [sendFeedback].
-     * Not a BirdDex endpoint: no cookies match S3's host, and the /api/ interceptors skip it.
-     */
+    /** Uploads to the single-use URL from the create response. */
     @PUT
     suspend fun uploadPhoto(@Url uploadUrl: String, @Body photo: RequestBody)
 
