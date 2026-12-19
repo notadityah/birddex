@@ -207,7 +207,7 @@ fun ReportMatchSheet(
             )
             report.error?.let {
                 Text(
-                    stringResource(if (it == ApiError.Network) R.string.detect_offline else R.string.report_failed),
+                    it.quotaMessage(R.string.report_failed),
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.error,
                     modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },

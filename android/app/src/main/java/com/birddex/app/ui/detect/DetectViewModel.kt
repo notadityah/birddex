@@ -11,6 +11,7 @@ import com.birddex.app.data.detect.Detection
 import com.birddex.app.data.detect.ImportResult
 import com.birddex.app.data.detect.PhotoPreparer
 import com.birddex.app.data.detect.PreparedPhoto
+import com.birddex.app.data.detect.Usage
 import com.birddex.app.data.feedback.FeedbackCategory
 import com.birddex.app.data.feedback.FeedbackRepository
 import com.birddex.app.data.feedback.FeedbackSent
@@ -121,6 +122,17 @@ class DetectViewModel internal constructor(
 
     private val _state = MutableStateFlow(DetectUiState())
     val state: StateFlow<DetectUiState> = _state.asStateFlow()
+
+    private val _usage = MutableStateFlow<Usage?>(null)
+    val usage = _usage.asStateFlow()
+    private var usageJob: Job? = null
+
+    fun refreshUsage() {
+        usageJob?.cancel()
+        usageJob = viewModelScope.launch {
+            _usage.value = (detector.usage() as? ApiResult.Success)?.value
+        }
+    }
 
     private val startupCleanupJob: Job
     private var prepareJob: Job? = null
@@ -262,6 +274,7 @@ class DetectViewModel internal constructor(
         _state.update { it.copy(detecting = true, detection = null, detectError = null, selectedSlug = null) }
         detectJob = viewModelScope.launch {
             val result = detector.detect(jpeg)
+            refreshUsage()
             _state.update {
                 when (result) {
                     is ApiResult.Success -> it.copy(
@@ -306,6 +319,7 @@ class DetectViewModel internal constructor(
                 }
                 is ApiResult.Failure -> _state.update { it.copy(saving = false, saveError = result.error) }
             }
+            refreshUsage()
         }
     }
 
@@ -341,6 +355,7 @@ class DetectViewModel internal constructor(
                 FeedbackRepository.appPage("/detect"),
                 current.prepared?.uploadJpeg,
             )
+            refreshUsage()
             if (session != reportSessionId) return@launch
             _state.update { state ->
                 val open = state.report ?: return@update state // closed meanwhile

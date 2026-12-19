@@ -22,7 +22,7 @@ sealed interface ApiError {
     /** Signed out or session expired. UnauthorizedInterceptor has already signed the app out. */
     data object Unauthorized : ApiError
     /** Any other HTTP error; [message] is the API's own `error`/`message` text when it sent one. */
-    data class Http(val code: Int, val message: String?) : ApiError
+    data class Http(val code: Int, val message: String?, val reason: String? = null, val retryAfter: Int? = null) : ApiError
     /** The response couldn't be read (wrong shape, HTML page, …). */
     data class Unexpected(val detail: String?) : ApiError
 }
@@ -56,12 +56,7 @@ fun httpError(response: Response<*>?, json: Json): ApiError {
     val body = runCatching { response.errorBody()?.string() }
         .onFailure { if (it is CancellationException) throw it }
         .getOrNull()
-    val message = body?.let { raw ->
-        runCatching {
-            val obj = json.parseToJsonElement(raw) as? JsonObject
-            (obj?.get("error") as? JsonPrimitive)?.contentOrNull
-                ?: (obj?.get("message") as? JsonPrimitive)?.contentOrNull
-        }.getOrNull()
-    }
-    return ApiError.Http(code, message)
+    val obj = body?.let { runCatching { json.parseToJsonElement(it) as? JsonObject }.getOrNull() }
+    fun field(key: String) = (obj?.get(key) as? JsonPrimitive)?.contentOrNull
+    return ApiError.Http(code, field("error") ?: field("message"), field("reason"), field("retryAfter")?.toIntOrNull())
 }

@@ -71,6 +71,9 @@ import coil3.compose.AsyncImage
 import com.birddex.app.R
 import com.birddex.app.data.birds.Bird
 import com.birddex.app.data.detect.Detection
+import com.birddex.app.data.detect.Usage
+import androidx.lifecycle.compose.LifecycleEventEffect
+import androidx.lifecycle.Lifecycle
 import com.birddex.app.data.detect.Prediction
 import com.birddex.app.data.network.ApiError
 import com.birddex.app.ui.components.BirdDexPreview
@@ -98,6 +101,8 @@ fun DetectScreen(
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val dex by viewModel.dex.collectAsStateWithLifecycle()
+    val usage by viewModel.usage.collectAsStateWithLifecycle()
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { viewModel.refreshUsage() }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val hasCamera = remember { context.packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY) }
@@ -112,6 +117,7 @@ fun DetectScreen(
     DetectContent(
         state = state,
         dex = dex,
+        usage = usage,
         hasCamera = hasCamera,
         onTakePhoto = {
             scope.launch {
@@ -160,6 +166,7 @@ internal fun DetectContent(
     onDetectAnother: () -> Unit,
     onSendReport: (String) -> Unit,
     onCloseReport: () -> Unit,
+    usage: Usage? = null,
     modifier: Modifier = Modifier,
 ) {
     val photo = state.photo
@@ -226,6 +233,21 @@ internal fun DetectContent(
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+
+                usage?.let {
+                    Column {
+                        Text(
+                            stringResource(R.string.usage_counts, it.detections.remaining, it.detections.limit, it.uploads.remaining),
+                            style = MaterialTheme.typography.labelLarge,
+                        )
+                        Text(
+                            stringResource(R.string.usage_storage, it.bytes.used / 1048576.0, it.bytes.limit / 1048576),
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        if (it.detectionPaused) Text(stringResource(R.string.usage_paused_detection))
+                        if (it.uploadsPaused) Text(stringResource(R.string.usage_paused_upload))
+                    }
+                }
 
                 val saved = state.saved
                 if (saved != null) {
@@ -329,8 +351,22 @@ private fun Detecting() {
 
 @Composable
 private fun DetectFailed(error: ApiError, onRetry: () -> Unit) {
-    val message = if (error == ApiError.Network) R.string.detect_offline else R.string.detect_failed
-    ErrorBanner(message = stringResource(message), onRetry = onRetry)
+    ErrorBanner(message = error.quotaMessage(R.string.detect_failed, detection = true), onRetry = onRetry)
+}
+
+@Composable
+internal fun ApiError.quotaMessage(fallback: Int, detection: Boolean = false): String {
+    if (this == ApiError.Network) return stringResource(R.string.detect_offline)
+    if (this !is ApiError.Http) return stringResource(fallback)
+    return when {
+        reason == "paused" -> stringResource(if (detection) R.string.usage_paused_detection else R.string.usage_paused_upload)
+        reason == "user_day" -> stringResource(R.string.usage_user_day)
+        reason == "global_day" -> stringResource(R.string.usage_global_day)
+        reason == "storage" -> stringResource(R.string.usage_storage_full)
+        code == 413 -> stringResource(R.string.usage_too_large)
+        code == 429 -> stringResource(R.string.usage_retry, retryAfter ?: 60)
+        else -> stringResource(fallback)
+    }
 }
 
 /** The website's ImageUploader: "Take photo" (when the phone has a camera) and "Choose photo". */

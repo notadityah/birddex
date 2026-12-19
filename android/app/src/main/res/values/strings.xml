@@ -337,4 +337,13 @@
     <string name="reset_request_new_link">Request a new link</string>
     <string name="link_signed_in_title">You\'re signed in</string>
     <string name="link_signed_in_body">To open this link, sign out first. You can sign back in afterwards.</string>
+    <string name="usage_counts">%1$d of %2$d identifications left · %3$d uploads left</string>
+    <string name="usage_storage">Resets at 00:00 UTC · %1$.1f of %2$d MiB used or reserved</string>
+    <string name="usage_paused_detection">Identification is paused. Try again later.</string>
+    <string name="usage_paused_upload">Photo uploads are paused. Try again later.</string>
+    <string name="usage_storage_full">You need 4 MiB free. Delete older photos or wait six minutes for pending uploads to expire.</string>
+    <string name="usage_user_day">You have reached your daily limit. Try again after 00:00 UTC.</string>
+    <string name="usage_global_day">BirdDex has reached its daily limit. Try again after 00:00 UTC.</string>
+    <string name="usage_retry">Too many requests. Try again in %1$d seconds.</string>
+    <string name="usage_too_large">Choose a smaller photo. Uploads are limited to 4 MiB.</string>
 </resources>

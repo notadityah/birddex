@@ -36,7 +36,23 @@ data class Detection(
     val birds: Map<String, Bird> = emptyMap(),
 )
 
+@Serializable
+data class Meter(val used: Long, val limit: Long) {
+    val remaining: Long get() = (limit - used).coerceAtLeast(0)
+}
+
+@Serializable
+data class Usage(
+    val detections: Meter,
+    val uploads: Meter,
+    val bytes: Meter,
+    val detectionPaused: Boolean,
+    val uploadsPaused: Boolean,
+)
+
 interface DetectRepository {
+    suspend fun usage(): ApiResult<Usage>
+
     /** Identifies the bird in a prepared JPEG (`PreparedPhoto.detectJpeg`). */
     suspend fun detect(jpeg: ByteArray): ApiResult<Detection>
 }
@@ -45,6 +61,8 @@ class NetworkDetectRepository @Inject constructor(
     private val api: BirdDexApi,
     private val json: Json,
 ) : DetectRepository {
+
+    override suspend fun usage() = apiCall(json) { api.usage() }
 
     override suspend fun detect(jpeg: ByteArray): ApiResult<Detection> = apiCall(json) {
         api.detect(DetectRequest(imageBase64 = Base64.getEncoder().encodeToString(jpeg), topN = TOP_N))

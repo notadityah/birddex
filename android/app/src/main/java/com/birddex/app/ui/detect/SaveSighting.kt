@@ -131,7 +131,7 @@ fun SightingSaver(
             }
             error?.let {
                 Text(
-                    stringResource(if (it == ApiError.Network) R.string.detect_offline else R.string.save_failed),
+                    it.quotaMessage(R.string.save_failed),
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.error,
                     modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },

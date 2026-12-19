@@ -45,6 +45,16 @@ class NetworkDetectRepositoryTest {
         MockResponse.Builder().code(code).addHeader("Content-Type", contentType).body(body).build(),
     )
 
+    @Test fun usageAndQuotaErrors() = runBlocking {
+        respond(200, """{"detections":{"used":3,"limit":30},"uploads":{"used":1,"limit":50},"bytes":{"used":20,"limit":524288000},"detectionPaused":false,"uploadsPaused":true,"resetsAt":"tomorrow"}""")
+        val usage = (repo.usage() as ApiResult.Success).value
+        assertEquals(27L, usage.detections.remaining)
+        assertTrue(usage.uploadsPaused)
+        assertEquals("/api/usage", server.takeRequest().url.encodedPath)
+        respond(429, """{"reason":"user_minute","retryAfter":42}""")
+        assertEquals(ApiResult.Failure(ApiError.Http(429, null, "user_minute", 42)), repo.detect(jpeg))
+    }
+
     @Test fun sendsThePhotoAsBase64AndAsksForFiveMatches() = runBlocking {
         respond(200, fixture)
 
