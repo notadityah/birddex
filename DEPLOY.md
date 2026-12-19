@@ -130,9 +130,8 @@ versions, unattached objects and other AWS costs are outside these quotas.
 
 ### Deployment checks
 
-Review `cdk diff --no-change-set` before deploying. The deployed CloudFront
-distribution uses a viewer function and default root object that differ from
-the local SPA error responses. Preserve existing routing during unrelated updates.
+Review `cdk diff --no-change-set` before deploying. Keep the CloudFront viewer
+function on the static site behavior so API errors reach clients unchanged.
 
 **Preconditions:** Docker Desktop must be running (the DetectLambda is an x86_64
 container image that gets built and pushed to ECR on every deploy).
@@ -145,7 +144,7 @@ CDK_DEFAULT_ACCOUNT=159987617860 CDK_DEFAULT_REGION=ap-southeast-2 \
 
 Optional sanity checks before deploying:
 ```bash
-cd backend && npm run build && npm test   # tsc + 20 CDK assertion tests
+cd backend && npm run build && npm test   # tsc + CDK assertion tests
 CDK_DEFAULT_ACCOUNT=159987617860 CDK_DEFAULT_REGION=ap-southeast-2 npx cdk diff
 ```
 
