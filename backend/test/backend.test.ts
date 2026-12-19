@@ -17,6 +17,27 @@ describe('BackendStack', () => {
     template = buildTemplate();
   });
 
+  test('the API can only read the configured budget and shares detection limits', () => {
+    template.hasResourceProperties('AWS::Lambda::Function', {
+      FunctionName: 'birddex-api',
+      Environment: { Variables: {
+        DETECT_PER_DAY: { Ref: 'DetectPerDay' },
+        DETECT_GLOBAL_PER_DAY: { Ref: 'DetectGlobalPerDay' },
+        BUDGET_NAME: { 'Fn::If': ['BudgetEnabled', { Ref: 'MonthlyCostBudget' }, ''] },
+      } },
+    });
+    template.hasResource('AWS::IAM::Policy', {
+      Condition: 'BudgetEnabled',
+      Properties: {
+        PolicyName: 'BirdDexReadMonthlyBudget',
+        PolicyDocument: { Statement: [{
+          Effect: 'Allow', Action: 'budgets:ViewBudget',
+          Resource: { 'Fn::Join': ['', ['arn:', { Ref: 'AWS::Partition' }, ':budgets::123456789012:budget/', {Ref:'MonthlyCostBudget'}]] },
+        }] },
+      },
+    });
+  });
+
   test('monthly budget uses the deployment address and warns on actual and forecast spend', () => {
     template.hasParameter('MonthlyBudgetUsd', { Default: '20' });
     template.hasParameter('BudgetEmail', { NoEcho: true });

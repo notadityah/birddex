@@ -4,6 +4,7 @@ import { useRouter } from 'vue-router'
 import { useFocusTrap } from '@/composables/useFocusTrap'
 import { useModalLifecycle } from '@/composables/useModalLifecycle'
 
+import { quotaMessage } from '@/utils/usage'
 const API = import.meta.env.VITE_API_URL
 const router = useRouter()
 
@@ -76,24 +77,23 @@ async function submit() {
       return
     }
     if (!res.ok) {
-      const body = await res.json().catch(() => ({}))
-      throw new Error(body.error || 'Failed to submit report')
+      throw new Error(await quotaMessage(res) || 'Failed to submit report')
     }
 
     const { uploadUrl } = await res.json()
 
-    // Upload the photo to S3 via the presigned PUT URL (same as saveSighting).
+    // Upload the photo via the single-use PUT URL (same as saveSighting).
     if (uploadUrl && props.imageBlob) {
       const uploadRes = await fetch(uploadUrl, {
         method: 'PUT',
         headers: { 'Content-Type': 'image/jpeg' },
         body: props.imageBlob,
-      })
-      if (!uploadRes.ok) throw new Error('Failed to upload image')
+      }).catch(() => null)
+      if (!uploadRes?.ok) error.value = 'Report received without a confirmed photo. ' + (uploadRes && await quotaMessage(uploadRes) || 'No need to resubmit.')
     }
 
     success.value = true
-    setTimeout(() => emit('close'), 2000)
+    if (!error.value) setTimeout(() => emit('close'), 2000)
   } catch (err) {
     error.value = err.message
   } finally {
@@ -117,7 +117,8 @@ async function submit() {
         <div v-if="success" class="text-center py-4">
           <div class="text-3xl mb-2 text-green-600">&#10003;</div>
           <p class="text-lg font-medium text-gray-900">Thanks for the report!</p>
-          <p class="text-sm text-gray-500 mt-1">We'll use it to improve detection.</p>
+          <p class="text-sm text-gray-500 mt-1">{{error || "We'll use it to improve detection."}}</p>
+          <button v-if="error" class="mt-3 underline" @click="emit('close')">Close</button>
         </div>
 
         <!-- Form -->

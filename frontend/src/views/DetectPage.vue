@@ -11,6 +11,26 @@ import SightingSaver from '@/components/detect/SightingSaver.vue'
 import ReportMatchModal from '@/components/detect/ReportMatchModal.vue'
 import SpinnerIcon from '@/components/SpinnerIcon.vue'
 
+import { quotaMessage, remaining } from '@/utils/usage'
+
+const usage = ref(null)
+let requestId = 0
+async function refreshUsage() {
+  const id = ++requestId
+  try {
+    const res = await fetch(API + '/api/usage', {credentials:'include'})
+    const result = res.ok ? await res.json() : null
+    if (id === requestId) usage.value = result
+  } catch {
+    if (id === requestId) usage.value = null
+  }
+}
+onMounted(() => {
+  refreshUsage()
+  window.addEventListener('focus',refreshUsage)
+})
+onUnmounted(() => window.removeEventListener('focus',refreshUsage))
+
 const API = import.meta.env.VITE_API_URL
 const router = useRouter()
 const birdStore = useBirdStore()
@@ -98,7 +118,11 @@ async function detect() {
       router.push({ name: 'login' })
       return
     }
-    if (!res.ok) throw new Error('Detection failed')
+    if (!res.ok) {
+      error.value = await quotaMessage(res, true) || 'Detection failed. Please try again.'
+      pageState.value = 'error'
+      return
+    }
 
     const data = await res.json()
     predictions.value = data.predictions
@@ -115,7 +139,7 @@ async function detect() {
     if (err.name === 'AbortError') return
     error.value = 'Detection failed. Please try again.'
     pageState.value = 'error'
-  }
+  } finally { refreshUsage() }
 }
 
 async function saveSighting(notes, isPublic) {
@@ -124,7 +148,11 @@ async function saveSighting(notes, isPublic) {
   error.value = null
 
   try {
-    // Create sighting with image upload
+    if (uploadBlob.value?.size > 4194304) {
+      error.value = 'Choose a smaller photo. Uploads are limited to 4 MiB.'
+      pageState.value = 'results'
+      return
+    }
     const res = await fetch(`${API}/api/sightings`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -137,17 +165,21 @@ async function saveSighting(notes, isPublic) {
       }),
     })
 
-    if (!res.ok) throw new Error('Failed to save sighting')
+    if (!res.ok) {
+      error.value = await quotaMessage(res) || 'Failed to save sighting. Please try again.'
+      pageState.value = 'results'
+      return
+    }
     const { uploadUrl } = await res.json()
 
-    // Upload image to S3 via presigned URL (higher-quality 2048px version)
+    // Upload image via single-use URL (higher-quality 2048px version)
     if (uploadUrl && uploadBlob.value) {
       const uploadRes = await fetch(uploadUrl, {
         method: 'PUT',
         headers: { 'Content-Type': 'image/jpeg' },
         body: uploadBlob.value,
-      })
-      if (!uploadRes.ok) throw new Error('Failed to upload image')
+      }).catch(() => null)
+      if (!uploadRes?.ok) error.value = 'Sighting saved without a confirmed photo. ' + (uploadRes && await quotaMessage(uploadRes) || 'Check your Dex before saving again.')
     }
 
     // Update bird store optimistically
@@ -161,7 +193,7 @@ async function saveSighting(notes, isPublic) {
   } catch {
     error.value = 'Failed to save sighting. Please try again.'
     pageState.value = 'results'
-  }
+  } finally { refreshUsage() }
 }
 
 function selectBird(slug) {
@@ -208,6 +240,15 @@ function changePhoto() {
       <p class="text-sm text-gray-500 mt-1">Upload a photo to identify a bird.</p>
     </div>
 
+    <div v-if="usage" role="status" class="mb-5 rounded-xl border border-gray-200 bg-white p-4 text-sm">
+      <div class="flex flex-wrap justify-between gap-1 font-medium text-forest-green">
+        <span>{{remaining(usage.detections)}} of {{usage.detections.limit}} identifications left</span>
+        <span>{{remaining(usage.uploads)}} uploads left</span>
+      </div>
+      <p class="text-xs mt-1 text-gray-600">Resets at 00:00 UTC · {{(usage.bytes.used / 1048576).toFixed(1)}} of {{usage.bytes.limit / 1048576}} MiB used or reserved</p>
+      <p v-if="usage.detectionPaused" class="mt-2 text-amber-800">Identification is paused. Try again later.</p>
+      <p v-if="usage.uploadsPaused" class="mt-2 text-amber-800">Photo uploads are paused. Try again later.</p>
+    </div>
     <!-- Error banner -->
     <div
       v-if="error"
@@ -216,7 +257,7 @@ function changePhoto() {
     >
       <p class="text-sm text-red-700">{{ error }}</p>
       <button
-        @click="retry"
+        v-if="pageState === 'error'" @click="retry"
         class="text-sm font-medium text-red-700 hover:text-red-900 underline cursor-pointer"
       >
         Retry
@@ -384,7 +425,7 @@ function changePhoto() {
       :matched-bird="matchedBird"
       :image-blob="uploadBlob"
       :preview-url="previewUrl"
-      @close="reportOpen = false"
+      @close="reportOpen = false; refreshUsage()"
     />
   </div>
 </template>

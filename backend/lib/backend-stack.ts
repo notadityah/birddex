@@ -1,4 +1,5 @@
 import * as cdk from "aws-cdk-lib/core";
+import { CfnPolicy } from "aws-cdk-lib/aws-iam";
 import { CfnBudget } from "aws-cdk-lib/aws-budgets";
 import * as s3 from "aws-cdk-lib/aws-s3";
 import * as secretsmanager from "aws-cdk-lib/aws-secretsmanager";
@@ -203,6 +204,8 @@ export class BackendStack extends cdk.Stack {
       },
     });
 
+    const daily = positiveInteger("DetectPerDay", 30);
+    const globalDaily = positiveInteger("DetectGlobalPerDay", 1000);
     const apiLambda = new NodejsFunction(this, "ApiLambda", {
       ...sharedLambdaProps,
       entry: path.join(__dirname, "../lambda/api/index.ts"),
@@ -211,12 +214,30 @@ export class BackendStack extends cdk.Stack {
       memorySize: 256,
       timeout: cdk.Duration.seconds(10),
       environment: {
+        DETECT_PER_DAY: daily,
+        DETECT_GLOBAL_PER_DAY: globalDaily,
+        BUDGET_ACCOUNT: this.account,
+        BUDGET_NAME: cdk.Fn.conditionIf("BudgetEnabled", budget.ref, "").toString(),
         BUCKET_NAME: bucket.bucketName,
         APP_SECRET_ARN: appSecret.secretArn,
         APP_BASE_URL: appBaseUrl,
         FRONTEND_ORIGIN: envConfig.allowedOrigins.join(","),
       },
     });
+
+    const viewBudget = new CfnPolicy(this, "ReadMonthlyBudget", {
+      policyName: "BirdDexReadMonthlyBudget",
+      roles: [apiLambda.role!.roleName],
+      policyDocument: {
+        Version: "2012-10-17",
+        Statement: [{
+          Effect: "Allow",
+          Action: "budgets:ViewBudget",
+          Resource: `arn:${this.partition}:budgets::${this.account}:budget/${budget.ref}`,
+        }],
+      },
+    });
+    viewBudget.cfnOptions.condition = budget.cfnOptions.condition;
 
     // Detect Lambda: Docker image because onnxruntime-node + ONNX model exceeds 250MB zip limit.
     // x86_64: onnxruntime-node only publishes x86 binaries (no ARM64 support).
@@ -245,8 +266,8 @@ export class BackendStack extends cdk.Stack {
         BUCKET_NAME: bucket.bucketName,
         MODEL_S3_KEY: `models/${MODEL_VERSION}/model.onnx`,
         DETECT_PER_MINUTE: positiveInteger("DetectPerMinute", 5),
-        DETECT_PER_DAY: positiveInteger("DetectPerDay", 30),
-        DETECT_GLOBAL_PER_DAY: positiveInteger("DetectGlobalPerDay", 1000),
+        DETECT_PER_DAY: daily,
+        DETECT_GLOBAL_PER_DAY: globalDaily,
         CLASSES_S3_KEY: `models/${MODEL_VERSION}/classes.txt`,
       },
     });

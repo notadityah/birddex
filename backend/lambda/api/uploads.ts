@@ -1,14 +1,20 @@
 import { PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
 import { randomUUID } from "node:crypto";
 import type { Context } from "hono";
-import type { TransactionSql } from "postgres";
+import type { Sql, TransactionSql } from "postgres";
 import { getDb } from "../lib/db.js";
+
+// postgres.js 3.x uses Omit for TransactionSql, losing the tagged-template
+// signature even though the runtime transaction is callable.
+export function transactionQuery(tx: TransactionSql): Sql {
+  return tx as TransactionSql & Sql;
+}
 
 export const MAX_PHOTO_BYTES = 4 * 1024 * 1024;
 type Kind = "sighting" | "feedback";
 
 export async function issuePhoto(
-  tx: TransactionSql, userId: string, key: string | null, recordId: string, kind: Kind,
+  tx: Sql, userId: string, key: string | null, recordId: string, kind: Kind,
 ) {
   if (!key) return {};
   const token = randomUUID();
@@ -41,7 +47,8 @@ export async function uploadPhoto(c: Context, s3: S3Client, token: string) {
   const data = Buffer.from(await c.req.arrayBuffer());
   if (data.length > MAX_PHOTO_BYTES) return c.json({ error: "Photo exceeds 4 MiB" }, 413);
   const db = await getDb();
-  return db.begin(async (tx) => {
+  return db.begin(async (transaction) => {
+    const tx = transactionQuery(transaction);
     const [slot] = await tx`
       SELECT image_key, user_id, record_id, kind,
         (SELECT uploads_paused FROM service_controls WHERE singleton) AS paused

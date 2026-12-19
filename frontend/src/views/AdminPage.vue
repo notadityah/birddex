@@ -6,10 +6,13 @@ import AdminBirdsTab from '@/components/admin/AdminBirdsTab.vue'
 import AdminSightingsTab from '@/components/admin/AdminSightingsTab.vue'
 import AdminFeedbackTab from '@/components/admin/AdminFeedbackTab.vue'
 
+import AdminUsageTab from '@/components/admin/AdminUsageTab.vue'
+
 const adminStore = useAdminStore()
 const activeTab = ref('users')
 
 const tabs = [
+  { key: 'usage', label: 'Usage & costs' },
   { key: 'users', label: 'Users' },
   { key: 'birds', label: 'Birds' },
   { key: 'sightings', label: 'Sightings' },
@@ -47,7 +50,7 @@ onMounted(() => {
 
     <!-- Tab Bar -->
     <div class="border-b border-gray-200 mb-6">
-      <nav class="flex gap-6" role="tablist">
+      <nav class="flex gap-6 overflow-x-auto whitespace-nowrap" role="tablist">
         <button
           v-for="tab in tabs"
           :key="tab.key"
@@ -92,6 +95,9 @@ onMounted(() => {
     </div>
     <div v-else-if="activeTab === 'feedback'" role="tabpanel" id="tabpanel-feedback" aria-labelledby="tab-feedback">
       <AdminFeedbackTab />
+    </div>
+    <div v-else-if="activeTab === 'usage'" role="tabpanel" id="tabpanel-usage" aria-labelledby="tab-usage">
+      <AdminUsageTab />
     </div>
   </div>
 </template>
