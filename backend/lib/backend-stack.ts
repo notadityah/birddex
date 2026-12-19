@@ -1,4 +1,5 @@
 import * as cdk from "aws-cdk-lib/core";
+import { CfnBudget } from "aws-cdk-lib/aws-budgets";
 import * as s3 from "aws-cdk-lib/aws-s3";
 import * as secretsmanager from "aws-cdk-lib/aws-secretsmanager";
 import * as lambda from "aws-cdk-lib/aws-lambda";
@@ -41,6 +42,34 @@ export class BackendStack extends cdk.Stack {
 
     const envName = (this.node.tryGetContext("env") as string) ?? "prod";
     const envConfig = ENV_CONFIGS[envName] ?? ENV_CONFIGS.prod;
+
+    const positiveInteger = (name: string, value: number) =>
+      new cdk.CfnParameter(this, name, {
+        type: "String", default: String(value), allowedPattern: "[1-9][0-9]{0,8}",
+      }).valueAsString;
+    const email = new cdk.CfnParameter(this, "BudgetEmail", {
+      type: "String", default: "", noEcho: true, allowedPattern: "(?:[^@\\s]+@[^@\\s]+)?",
+    });
+    const monthlyUsd = positiveInteger("MonthlyBudgetUsd", 20);
+    // Account-wide spending, including services not tagged by this stack.
+    const budget = new CfnBudget(this, "MonthlyCostBudget", {
+      budget: {
+        budgetType: "COST", timeUnit: "MONTHLY",
+        budgetLimit: { amount: cdk.Token.asNumber(monthlyUsd), unit: "USD" },
+      },
+      notificationsWithSubscribers: [50, 75, 90, 100, "forecast"].map((threshold) => ({
+        notification: {
+          comparisonOperator: "GREATER_THAN",
+          notificationType: threshold === "forecast" ? "FORECASTED" : "ACTUAL",
+          thresholdType: "PERCENTAGE",
+          threshold: typeof threshold === "number" ? threshold : 100,
+        },
+        subscribers: [{ subscriptionType: "EMAIL", address: email.valueAsString }],
+      })),
+    });
+    budget.cfnOptions.condition = new cdk.CfnCondition(this, "BudgetEnabled", {
+      expression: cdk.Fn.conditionNot(cdk.Fn.conditionEquals(email.valueAsString, "")),
+    });
 
     // Override with context values if provided
     const certArn = this.node.tryGetContext("certArn") as string | undefined;
@@ -200,10 +229,14 @@ export class BackendStack extends cdk.Stack {
     const detectLambda = new lambda.DockerImageFunction(this, "DetectLambda", {
       code: lambda.DockerImageCode.fromImageAsset(path.join(__dirname, ".."), {
         file: "lambda/detect/Dockerfile",
+        exclude: ["node_modules", "cdk.out", "test", "lib", "bin", "*.js", "*.d.ts"],
       }),
       functionName: "birddex-detect",
       architecture: lambda.Architecture.X86_64,
       memorySize: 1536,
+      // Small regional accounts cannot leave the required 100 slots unreserved.
+      reservedConcurrentExecutions:
+        this.node.tryGetContext("reserveDetection") === "true" ? 5 : undefined,
       timeout: cdk.Duration.seconds(30),
       ephemeralStorageSize: cdk.Size.mebibytes(1024),
       logRetention: LOG_RETENTION,
@@ -211,6 +244,9 @@ export class BackendStack extends cdk.Stack {
         APP_SECRET_ARN: appSecret.secretArn,
         BUCKET_NAME: bucket.bucketName,
         MODEL_S3_KEY: `models/${MODEL_VERSION}/model.onnx`,
+        DETECT_PER_MINUTE: positiveInteger("DetectPerMinute", 5),
+        DETECT_PER_DAY: positiveInteger("DetectPerDay", 30),
+        DETECT_GLOBAL_PER_DAY: positiveInteger("DetectGlobalPerDay", 1000),
         CLASSES_S3_KEY: `models/${MODEL_VERSION}/classes.txt`,
       },
     });
@@ -248,11 +284,15 @@ export class BackendStack extends cdk.Stack {
       integration: new HttpLambdaIntegration("AuthIntegration", authLambda),
     });
 
-    httpApi.addRoutes({
+    const [detectRoute] = httpApi.addRoutes({
       path: "/api/detect",
       methods: [apigwv2.HttpMethod.POST],
       integration: new HttpLambdaIntegration("DetectIntegration", detectLambda),
     });
+    defaultStage.addPropertyOverride("RouteSettings", {
+      "POST /api/detect": { ThrottlingRateLimit: 5, ThrottlingBurstLimit: 5 },
+    });
+    defaultStage.node.addDependency(detectRoute);
 
     httpApi.addRoutes({
       path: "/api/{proxy+}",

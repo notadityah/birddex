@@ -42,6 +42,44 @@ Apply the relevant statements from `backend/lambda/migrate/schema.sql`.
 
 ## 2. Backend deploy (lambdas / API / infra)
 
+### Detection cost controls
+
+Before deploying the quota-aware Lambda for the first time, run the block between
+`-- BEGIN detection quotas` and `-- END detection quotas` in
+`backend/lambda/migrate/schema.sql` on Neon in a transaction. It is safe to rerun.
+Check that `SELECT count(*) FROM detection_total` returns 1. The Lambda fails
+closed if the database cannot reserve an attempt. Roll back the Lambda first
+if necessary and leave the additive tables in place.
+
+CloudFormation parameters are set with `--parameters NAME=VALUE` on CDK deploy.
+Keep previous parameter values on updates. Set `BudgetEmail` to an address
+on first deploy to enable the optional account-wide AWS budget. Leaving it
+empty disables this stack's budget. Keep addresses out of source control.
+
+| Parameter | Default | Meaning |
+|---|---:|---|
+| MonthlyBudgetUsd | 20 | Alert on actual spend above 50%, 75%, 90%, 100% and forecast above 100% |
+| DetectPerMinute | 5 | Attempts per account per UTC clock minute |
+| DetectPerDay | 30 | Attempts per account per UTC day |
+| DetectGlobalPerDay | 1000 | Attempts across all users per UTC day |
+
+AWS alerts can lag spend and do not stop charges. The detection route has a
+5 request/s target with a burst of 5. Leave Lambda reservations off in Sydney
+while regional concurrency is 10. Only use `-c reserveDetection=true` with at
+least 105 available unreserved slots to reserve 5.
+
+Authenticated attempts count after basic validation, even if the image fetch
+or inference fails. Quota rejections consume no additional attempts and return
+HTTP 429 with `Retry-After` in seconds and JSON `reason` and `retryAfter`.
+Gateway throttles can also return 429 without that metadata. Counters roll
+over in place on the next admitted request. No cleanup job is needed.
+
+### Deployment checks
+
+Review `cdk diff --no-change-set` before deploying. The deployed CloudFront
+distribution uses a viewer function and default root object that differ from
+the local SPA error responses. Preserve existing routing during unrelated updates.
+
 **Preconditions:** Docker Desktop must be running (the DetectLambda is an x86_64
 container image that gets built and pushed to ECR on every deploy).
 

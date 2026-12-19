@@ -6,11 +6,10 @@
  * some routes (GET /api/birds) are public.
  *
  * Images: Sighting images are stored in S3 under `images/{userId}/{uuid}.{ext}`.
- * Clients receive presigned PUT URLs for upload and presigned GET URLs for viewing.
+ * Clients receive single-use PUT URLs for upload and presigned GET URLs for viewing.
  */
 import {
   S3Client,
-  PutObjectCommand,
   DeleteObjectCommand,
   GetObjectCommand,
 } from "@aws-sdk/client-s3";
@@ -22,6 +21,8 @@ import { handle } from "hono/aws-lambda";
 import { randomUUID } from "crypto";
 import { getDb, getPgPool } from "../lib/db.js";
 import { getSecretJson } from "../lib/secrets.js";
+
+import { issuePhoto, uploadDenied, uploadPhoto } from "./uploads.js";
 
 const s3 = new S3Client({});
 
@@ -39,6 +40,8 @@ async function deleteS3Object(key: string) {
         Key: key,
       }),
     );
+    const db = await getDb();
+    await db`UPDATE photo_usage SET removed = TRUE WHERE image_key = ${key}`;
   } catch (err) {
     console.error("Failed to delete S3 object:", key, err);
   }
@@ -90,6 +93,12 @@ async function requireAdmin(req: Request) {
 }
 
 const app = new Hono();
+
+app.put("/api/uploads/:token", async (c) => {
+  const token = c.req.param("token");
+  if (!UUID_RE.test(token)) return c.json({ error: "Invalid upload link" }, 400);
+  return uploadPhoto(c, s3, token);
+});
 
 // GET /api/birds — public endpoint
 app.get("/api/birds", async (c) => {
@@ -159,7 +168,6 @@ app.post("/api/sightings", async (c) => {
   }
 
   let imageKey: string | null = null;
-  let uploadUrl: string | undefined;
   if (body.imageExt !== undefined) {
     const rawExt = body.imageExt.trim().toLowerCase();
     if (!ALLOWED_EXTS.has(rawExt)) {
@@ -169,14 +177,6 @@ app.post("/api/sightings", async (c) => {
       );
     }
     imageKey = `images/${session.user.id}/${randomUUID()}.${rawExt}`;
-    uploadUrl = await getSignedUrl(
-      s3,
-      new PutObjectCommand({
-        Bucket: process.env.BUCKET_NAME!,
-        Key: imageKey,
-      }),
-      { expiresIn: 300 },
-    );
   }
 
   const detectedAt = body.detectedAt ? new Date(body.detectedAt) : new Date();
@@ -188,19 +188,25 @@ app.post("/api/sightings", async (c) => {
 
   const db = await getDb();
   const id = randomUUID();
-  await db`
-    INSERT INTO sighting (id, user_id, bird_id, image_key, detected_at, notes, public)
-    VALUES (
-      ${id},
-      ${session.user.id},
-      ${body.birdId},
-      ${imageKey},
-      ${detectedAt},
-      ${body.notes ?? null},
-      ${isPublic}
-    )
-  `;
-
+  const result = await db.begin(async (tx) => {
+    const slot = await issuePhoto(tx, session.user.id, imageKey, id, "sighting");
+    if (slot.reason) return slot;
+    await tx`
+      INSERT INTO sighting (id, user_id, bird_id, image_key, detected_at, notes, public)
+      VALUES (
+        ${id},
+        ${session.user.id},
+        ${body.birdId},
+        NULL,
+        ${detectedAt},
+        ${body.notes ?? null},
+        ${isPublic}
+      )
+    `;
+    return slot;
+  });
+  if (result.reason) return uploadDenied(c, result.reason);
+  const { uploadUrl } = result;
   return c.json({ id, imageKey, uploadUrl }, 201);
 });
 
@@ -351,7 +357,7 @@ app.delete("/api/sightings", async (c) => {
 
   const db = await getDb();
   const rows = await db`
-    SELECT image_key FROM sighting WHERE user_id = ${session.user.id}
+    DELETE FROM sighting WHERE user_id = ${session.user.id} RETURNING image_key
   `;
 
   // Delete S3 objects in parallel
@@ -361,11 +367,7 @@ app.delete("/api/sightings", async (c) => {
       .map((r) => deleteS3Object(r.image_key as string)),
   );
 
-  const result = await db`
-    DELETE FROM sighting WHERE user_id = ${session.user.id}
-  `;
-
-  return c.json({ ok: true, deleted: result.count });
+  return c.json({ ok: true, deleted: rows.count });
 });
 
 app.delete("/api/sightings/:id", async (c) => {
@@ -414,10 +416,8 @@ app.post("/api/feedback", async (c) => {
   const pageUrl = body.pageUrl?.trim()?.slice(0, 500) ?? null;
 
   // Optional attached image (e.g. the user's photo from a "wrong match" detect
-  // report). Mirrors the sighting upload flow: return a presigned PUT URL and the
-  // client uploads the blob directly to S3.
+  // report). Shares the same quota as sighting photos.
   let imageKey: string | null = null;
-  let uploadUrl: string | undefined;
   if (body.imageExt !== undefined) {
     const rawExt = body.imageExt.trim().toLowerCase();
     if (!ALLOWED_EXTS.has(rawExt)) {
@@ -429,23 +429,21 @@ app.post("/api/feedback", async (c) => {
     // Under images/ so it's covered by the lambda's existing S3 grants
     // (bucket.grantPut/Read/Delete on "images/*" in backend-stack.ts).
     imageKey = `images/feedback/${session.user.id}/${randomUUID()}.${rawExt}`;
-    uploadUrl = await getSignedUrl(
-      s3,
-      new PutObjectCommand({
-        Bucket: process.env.BUCKET_NAME!,
-        Key: imageKey,
-      }),
-      { expiresIn: 300 },
-    );
   }
 
   const db = await getDb();
   const id = randomUUID();
-  await db`
-    INSERT INTO feedback (id, user_id, category, message, page_url, image_key)
-    VALUES (${id}, ${session.user.id}, ${category}, ${message}, ${pageUrl}, ${imageKey})
-  `;
-
+  const result = await db.begin(async (tx) => {
+    const slot = await issuePhoto(tx, session.user.id, imageKey, id, "feedback");
+    if (slot.reason) return slot;
+    await tx`
+      INSERT INTO feedback (id, user_id, category, message, page_url, image_key)
+      VALUES (${id}, ${session.user.id}, ${category}, ${message}, ${pageUrl}, NULL)
+    `;
+    return slot;
+  });
+  if (result.reason) return uploadDenied(c, result.reason);
+  const { uploadUrl } = result;
   return c.json({ id, uploadUrl }, 201);
 });
 
